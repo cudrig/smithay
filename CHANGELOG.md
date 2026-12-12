@@ -156,6 +156,11 @@ is used for timestamps for synthesized events.
 
 ### Additions
 
+- `DrmCompositor::update_cursor_location` moves the cursor plane of the frame rendered
+  but not queued yet, and of the frame waiting in the queue behind a pending one,
+  without rendering again. A compositor that renders ahead of time can call it right
+  before the queued frame is submitted, so the cursor shows its latest position.
+
 - Add `WmWindowProperty::Other` to forward unrecognized X11 property changes to the compositor.
 
 
