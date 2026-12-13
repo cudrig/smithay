@@ -57,6 +57,7 @@ where
     compositor: CompositorList<A, F, U, G>,
     color_formats: Vec<DrmFourcc>,
     renderer_formats: Vec<DrmFormat>,
+    commit_on_init: bool,
 }
 
 /// Locked variant of the [`DrmOutputManager`].
@@ -75,6 +76,7 @@ where
     compositor_arc: CompositorList<A, F, U, G>,
     color_formats: &'a [DrmFourcc],
     renderer_formats: &'a [DrmFormat],
+    commit_on_init: bool,
 }
 
 impl<A, F, U, G> fmt::Debug for DrmOutputManager<A, F, U, G>
@@ -95,6 +97,7 @@ where
             .field("compositor", &self.compositor)
             .field("color_formats", &self.color_formats)
             .field("renderer_formats", &self.renderer_formats)
+            .field("commit_on_init", &self.commit_on_init)
             .finish()
     }
 }
@@ -118,6 +121,7 @@ where
             // skip compositor_arc to avoid unnecessary repetition
             .field("color_formats", &self.color_formats)
             .field("renderer_formats", &self.renderer_formats)
+            .field("commit_on_init", &self.commit_on_init)
             .finish()
     }
 }
@@ -132,6 +136,23 @@ where
     /// Access the underlying managed device
     pub fn device(&self) -> &DrmDevice {
         &self.device
+    }
+
+    /// Whether [`LockedDrmOutputManager::initialize_output`] renders and commits a first frame
+    /// for the new output before returning (the default, `true`).
+    ///
+    /// That frame locks in the primary plane with the chosen format, so a following frame using
+    /// additional planes does not hit bandwidth limits of the new configuration. It is composed
+    /// from the render elements passed to `initialize_output` and is black if none are given for
+    /// the crtc, which replaces whatever the crtc was showing (e.g. the last frame left by a
+    /// previous compositor) before the caller had a chance to render anything.
+    ///
+    /// With `false` the output is created without any commit (only test commits): the crtc keeps
+    /// showing its previous content until the first frame queued by the caller, which then does
+    /// the page-flip or the modeset. The frame is still committed if the output could only be
+    /// created after lowering the bandwidth of the other outputs.
+    pub fn set_commit_on_init(&mut self, enabled: bool) {
+        self.commit_on_init = enabled;
     }
 
     /// Mutably access the underlying managed device
@@ -255,6 +276,7 @@ where
             compositor: Default::default(),
             color_formats: color_formats.into_iter().collect(),
             renderer_formats: renderer_formats.into_iter().collect(),
+            commit_on_init: true,
         }
     }
 
@@ -273,6 +295,7 @@ where
             compositor_arc: self.compositor.clone(),
             color_formats: &self.color_formats,
             renderer_formats: &self.renderer_formats,
+            commit_on_init: self.commit_on_init,
         }
     }
 }
@@ -308,7 +331,8 @@ where
     /// - `planes` defines which planes the compositor is allowed to use for direct scan-out.
     ///   `None` will result in the compositor to use all planes as specified by [`DrmSurface::planes`][super::DrmSurface::planes]
     /// - `renderer` used for compositing, when commits are necessarily to realize bandwidth constraints
-    /// - `render_elements` used for rendering, when commits are necessarily to realize bandwidth constraints
+    /// - `render_elements` used for rendering, when commits are necessarily to realize bandwidth constraints,
+    ///   and for the first frame of the new output (see [`DrmOutputManager::set_commit_on_init`])
     #[allow(clippy::too_many_arguments)]
     pub fn initialize_output<R, E>(
         &mut self,
@@ -367,6 +391,8 @@ where
             };
 
         let compositor = create_compositor(false);
+        // Whether other outputs had to give up bandwidth for this one (see below).
+        let mut lowered_bandwidth = false;
 
         // Okay, so this can fail for various reasons...
         //
@@ -402,6 +428,7 @@ where
                     ?err,
                     "failed to initialize crtc, trying to lower bandwidth"
                 );
+                lowered_bandwidth = true;
 
                 for compositor in self.compositor.values_mut() {
                     let compositor = compositor.get_mut().unwrap();
@@ -478,12 +505,15 @@ where
 
         // We need to render the new output once to lock in the primary plane as used with the new format, so we don't hit the bandwidth issue,
         // when downstream potentially uses `FrameFlags::DEFAULT` immediately after this.
-
-        let compositor = self.compositor.get_mut(&crtc).unwrap();
-        let compositor = compositor.get_mut().unwrap();
-        if let Err(err) = render_elements.submit_composited_frame(&mut *compositor, renderer) {
-            self.compositor.remove(&crtc);
-            return Err(err);
+        // Unless disabled with `DrmOutputManager::set_commit_on_init`, as long as the other outputs did not
+        // have to give up bandwidth for this one.
+        if self.commit_on_init || lowered_bandwidth {
+            let compositor = self.compositor.get_mut(&crtc).unwrap();
+            let compositor = compositor.get_mut().unwrap();
+            if let Err(err) = render_elements.submit_composited_frame(&mut *compositor, renderer) {
+                self.compositor.remove(&crtc);
+                return Err(err);
+            }
         }
 
         Ok(DrmOutput {
