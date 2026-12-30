@@ -195,11 +195,14 @@ where
                 {
                     let parent = &exported_state.exported_surface;
 
+                    // Outside of `with_states`: it locks the states of the parent, which may be the
+                    // very same surface as the child.
+                    let valid = is_valid_parent(&child, parent);
                     let mut invalid = false;
                     let mut changed = false;
                     compositor::with_states(&child, |states| {
                         if let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() {
-                            if is_valid_parent(&child, parent) {
+                            if valid {
                                 let mut role = data.lock().unwrap();
                                 changed = role.parent.as_ref() != Some(parent);
                                 role.parent = Some(parent.clone());
