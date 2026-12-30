@@ -963,6 +963,12 @@ impl AtomicDrmSurface {
         }
 
         let _guard = self.span.enter();
+        // Without connectors the crtc is off already. Turning it off again right after doing so
+        // would find the flip of the first commit still in flight, and wait for it.
+        if self.used_planes.lock().unwrap().is_empty() && self.state.read().unwrap().connectors.is_empty() {
+            return Ok(());
+        }
+
         let prop_mapping = self.prop_mapping.read().unwrap();
         let mut req = AtomicRequest::new(&prop_mapping);
         // reset all planes we used
