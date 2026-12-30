@@ -1,35 +1,106 @@
-// TODO calloop source
-// - poll POLLHUP/POLLIN on close_fd
-// - poll for accept
-
 use calloop::{
-    EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory, generic::Generic,
+    EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory,
+    generic::Generic,
+    ping::{Ping, PingSource, make_ping},
 };
+use rustix::event::{PollFd, PollFlags, poll};
 use std::{
-    io,
+    io::{self, PipeReader, PipeWriter},
     os::unix::{
         io::OwnedFd,
         net::{UnixListener, UnixStream},
     },
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    thread,
 };
+
+/// Connections accepted and not yet given to the event loop.
+const QUEUE: usize = 4;
 
 /// Security context listener event source.
 ///
 /// This implements [`EventSource`] and may be inserted into an event loop.
+///
+/// The connections are accepted in a thread of its own. The client shares the file description of the
+/// listening socket, so it can clear `O_NONBLOCK` right before `accept`, or take the connection which
+/// `poll` announced: `accept` can always block, and it must not block the event loop.
 #[derive(Debug)]
 pub struct SecurityContextListenerSource {
-    listen_fd: Generic<UnixListener>,
+    accepted: Receiver<io::Result<UnixStream>>,
+    ready: PingSource,
+    wake: Ping,
     close_fd: Generic<OwnedFd>,
+    /// Closing it ends the thread.
+    _running: PipeWriter,
 }
 
 impl SecurityContextListenerSource {
     pub(super) fn new(listen_fd: UnixListener, close_fd: OwnedFd) -> io::Result<Self> {
         listen_fd.set_nonblocking(true)?;
-        let listen_fd = Generic::new(listen_fd, Interest::READ, Mode::Level);
+        let (stopped, running) = io::pipe()?;
+        let (wake, ready) = make_ping()?;
+        let (sender, accepted) = sync_channel(QUEUE);
+        let thread_wake = wake.clone();
+        thread::Builder::new()
+            .name("security-context".into())
+            .stack_size(128 * 1024)
+            .spawn(move || accept_connections(listen_fd, stopped, sender, thread_wake))?;
         // close_fd.set_nonblocking(true);
         // XXX POLLHUP
         let close_fd = Generic::new(close_fd, Interest::READ, Mode::Level);
-        Ok(Self { listen_fd, close_fd })
+        Ok(Self {
+            accepted,
+            ready,
+            wake,
+            close_fd,
+            _running: running,
+        })
+    }
+}
+
+/// Accepts connections until the source is dropped.
+///
+/// If the client makes `accept` block, the thread ends with the next connection after that.
+fn accept_connections(
+    listener: UnixListener,
+    stopped: PipeReader,
+    sender: SyncSender<io::Result<UnixStream>>,
+    wake: Ping,
+) {
+    loop {
+        let mut fds = [
+            PollFd::new(&listener, PollFlags::IN | PollFlags::RDHUP),
+            PollFd::new(&stopped, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => {
+                let _ = sender.send(Err(err.into()));
+                wake.ping();
+                return;
+            }
+        }
+        if !fds[1].revents().is_empty() {
+            return;
+        }
+        let accepted = match listener.accept() {
+            Ok((stream, _)) => Ok(stream),
+            // The client can shut the socket down: it is always ready then, and nobody can connect.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let over = PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR;
+                if fds[0].revents().intersects(over) {
+                    return;
+                }
+                continue;
+            }
+            Err(err) => Err(err),
+        };
+        // It waits while the queue is full, also after an error: this does not spin.
+        if sender.send(accepted).is_err() {
+            return;
+        }
+        wake.ping();
     }
 }
 
@@ -45,40 +116,48 @@ impl EventSource for SecurityContextListenerSource {
         token: Token,
         mut callback: F,
     ) -> io::Result<PostAction> {
-        self.listen_fd.process_events(readiness, token, |_, socket| {
-            loop {
-                // The client shares this file description and can clear O_NONBLOCK at any
-                // time, which would leave the event loop blocked inside accept.
-                socket.set_nonblocking(true)?;
-                match socket.accept() {
-                    Ok((stream, _)) => callback(stream, &mut ()),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    Err(e) => {
-                        return Err(e);
+        let accepted = &self.accepted;
+        let mut more = false;
+        let mut result = Ok(());
+        self.ready
+            .process_events(readiness, token, |(), &mut ()| {
+                more = true;
+                for _ in 0..QUEUE {
+                    match accepted.try_recv() {
+                        Ok(Ok(stream)) => callback(stream, &mut ()),
+                        Ok(Err(err)) => {
+                            result = Err(err);
+                            break;
+                        }
+                        Err(_) => {
+                            more = false;
+                            break;
+                        }
                     }
                 }
-            }
-            Ok(PostAction::Continue)
-        })?;
+            })
+            .map_err(io::Error::other)?;
+        if more {
+            self.wake.ping();
+        }
+        result?;
 
         self.close_fd
             .process_events(readiness, token, |_, _fd| Ok(PostAction::Remove))
     }
 
     fn register(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> calloop::Result<()> {
-        self.listen_fd.register(poll, token_factory)?;
+        self.ready.register(poll, token_factory)?;
         self.close_fd.register(poll, token_factory)
     }
 
     fn reregister(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> calloop::Result<()> {
-        self.listen_fd.reregister(poll, token_factory)?;
+        self.ready.reregister(poll, token_factory)?;
         self.close_fd.reregister(poll, token_factory)
     }
 
     fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
         self.close_fd.unregister(poll)?;
-        self.listen_fd.unregister(poll)
+        self.ready.unregister(poll)
     }
 }
