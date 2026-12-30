@@ -923,8 +923,10 @@ impl ImportMemWl for GlesRenderer {
 
             // number of bytes per pixel
             let pixelsize = gl_bpp(read_format, type_).expect("We check the format before") / 8;
-            // ensure consistency, the SHM handler of smithay should ensure this
-            assert!((offset + (height - 1) * stride + width * pixelsize as i32) as usize <= len);
+            // the SHM handler of smithay should ensure this
+            if (offset + (height - 1) * stride + width * pixelsize as i32) as usize > len {
+                return Err(GlesError::UnexpectedSize);
+            }
 
             let mut upload_full = false;
 

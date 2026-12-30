@@ -216,23 +216,14 @@ impl MemMap {
         if self.ptr.is_null() {
             return Err(());
         }
+        // Map the fd with the new size before giving up the old map: the client can make this fail
+        // (e.g. by sealing its memfd), and there may still be buffers of this pool in use.
+        let ptr = unsafe { map(fd, newsize) }?;
         // memunmap cannot fail, as we are unmapping a pre-existing map
         let _ = unsafe { unmap(self.ptr, self.size) };
-        // remap the fd with the new size
-        match unsafe { map(fd, newsize) } {
-            Ok(ptr) => {
-                // update the parameters
-                self.ptr = ptr;
-                self.size = usize::from(newsize);
-                Ok(())
-            }
-            Err(()) => {
-                // set ourselves in an empty state
-                self.ptr = ptr::null_mut();
-                self.size = 0;
-                Err(())
-            }
-        }
+        self.ptr = ptr;
+        self.size = usize::from(newsize);
+        Ok(())
     }
 
     fn size(&self) -> usize {
