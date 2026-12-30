@@ -3,7 +3,10 @@ use calloop::{
     generic::Generic,
     ping::{Ping, PingSource, make_ping},
 };
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+};
 use std::{
     io::{self, PipeReader, PipeWriter},
     os::unix::{
@@ -16,6 +19,12 @@ use std::{
 
 /// Connections accepted and not yet given to the event loop.
 const QUEUE: usize = 4;
+
+/// Time without trying again after an error: usually there are no free file descriptors.
+const RETRY: Timespec = Timespec {
+    tv_sec: 1,
+    tv_nsec: 0,
+};
 
 /// Security context listener event source.
 ///
@@ -42,7 +51,7 @@ impl SecurityContextListenerSource {
         let (sender, accepted) = sync_channel(QUEUE);
         let thread_wake = wake.clone();
         thread::Builder::new()
-            .name("security-context".into())
+            .name("sandbox-accept".into())
             .stack_size(128 * 1024)
             .spawn(move || accept_connections(listen_fd, stopped, sender, thread_wake))?;
         // close_fd.set_nonblocking(true);
@@ -74,7 +83,7 @@ fn accept_connections(
         ];
         match poll(&mut fds, None) {
             Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
+            Err(Errno::INTR) => continue,
             Err(err) => {
                 let _ = sender.send(Err(err.into()));
                 wake.ping();
@@ -84,23 +93,29 @@ fn accept_connections(
         if !fds[1].revents().is_empty() {
             return;
         }
-        let accepted = match listener.accept() {
-            Ok((stream, _)) => Ok(stream),
+        let accepted = listener.accept().map(|(stream, _)| stream);
+        let failed = accepted.is_err();
+        if let Err(err) = &accepted {
             // The client can shut the socket down: it is always ready then, and nobody can connect.
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let over = PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR;
-                if fds[0].revents().intersects(over) {
-                    return;
-                }
+            let over = PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR;
+            if fds[0].revents().intersects(over) {
+                return;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
                 continue;
             }
-            Err(err) => Err(err),
-        };
-        // It waits while the queue is full, also after an error: this does not spin.
+        }
+        // It waits while the queue is full.
         if sender.send(accepted).is_err() {
             return;
         }
         wake.ping();
+        if failed {
+            let mut stop = [PollFd::new(&stopped, PollFlags::IN)];
+            if !matches!(poll(&mut stop, Some(&RETRY)), Ok(0) | Err(Errno::INTR)) {
+                return;
+            }
+        }
     }
 }
 
