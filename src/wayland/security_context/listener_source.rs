@@ -47,6 +47,9 @@ impl EventSource for SecurityContextListenerSource {
     ) -> io::Result<PostAction> {
         self.listen_fd.process_events(readiness, token, |_, socket| {
             loop {
+                // The client shares this file description and can clear O_NONBLOCK at any
+                // time, which would leave the event loop blocked inside accept.
+                socket.set_nonblocking(true)?;
                 match socket.accept() {
                     Ok((stream, _)) => callback(stream, &mut ()),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
