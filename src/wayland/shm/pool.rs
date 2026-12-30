@@ -357,3 +357,26 @@ unsafe fn siginfo_si_addr(info: *mut libc::siginfo_t) -> *mut libc::c_void {
 unsafe fn siginfo_si_addr(info: *mut libc::siginfo_t) -> *mut libc::c_void {
     unsafe { (*info).si_addr as _ }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
+
+    #[test]
+    fn a_pool_that_cannot_grow_keeps_its_memory() {
+        let fd = memfd_create("pool", MemfdFlags::ALLOW_SEALING).unwrap();
+        ftruncate(&fd, 8192).unwrap();
+        let sealed = fd.try_clone().unwrap();
+        let size = |size| NonZeroUsize::new(size).unwrap();
+        let pool = InnerPool::new(fd, size(4096)).unwrap();
+        pool.with_data_mut(|ptr, _| unsafe { ptr.write(7) }).unwrap();
+
+        // from now on it cannot be mapped for writing again
+        fcntl_add_seals(&sealed, SealFlags::FUTURE_WRITE).unwrap();
+        assert!(pool.resize(size(8192)).is_err());
+        assert_eq!(pool.size(), 4096);
+        let read = pool.with_data(|ptr, len| (unsafe { ptr.read() }, len));
+        assert_eq!(read, Ok((7, 4096)));
+    }
+}
