@@ -6,6 +6,7 @@ use crate::{
     },
     utils::{Buffer, Physical, Point, Rectangle, Scale, Transform},
 };
+use std::collections::HashMap;
 
 const SIZE: i32 = 24;
 
@@ -15,6 +16,7 @@ struct TestElement {
     commit: CommitCounter,
     geometry: Rectangle<i32, Physical>,
     opaque: bool,
+    effect: bool,
 }
 
 impl TestElement {
@@ -24,6 +26,14 @@ impl TestElement {
             commit: CommitCounter::default(),
             geometry: Rectangle::new((x, y).into(), (w, h).into()),
             opaque,
+            effect: false,
+        }
+    }
+
+    fn effect(x: i32, y: i32, w: i32, h: i32) -> Self {
+        TestElement {
+            effect: true,
+            ..TestElement::new(x, y, w, h, false)
         }
     }
 }
@@ -60,6 +70,10 @@ impl Element for TestElement {
             OpaqueRegions::default()
         }
     }
+
+    fn is_framebuffer_effect(&self) -> bool {
+        self.effect
+    }
 }
 
 fn tracker() -> OutputDamageTracker {
@@ -68,6 +82,16 @@ fn tracker() -> OutputDamageTracker {
 
 fn damage(tracker: &mut OutputDamageTracker, elements: &[TestElement]) -> Vec<Rectangle<i32, Physical>> {
     tracker.damage_output(1, elements).unwrap().0.cloned().unwrap_or_default()
+}
+
+/// The effects that have to capture again what is behind them
+fn captures(tracker: &mut OutputDamageTracker, elements: &[TestElement]) -> Vec<Id> {
+    let states = tracker.damage_output(1, elements).unwrap().1.states;
+    states
+        .into_iter()
+        .filter(|(_, state)| state.needs_capture)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// What is seen at a pixel: the elements from the front to the first opaque one
@@ -136,6 +160,48 @@ fn losing_one_of_two_instances_damages_where_it_was() {
         .all(|p| damage.iter().any(|d| d.contains(p))));
 }
 
+#[test]
+fn an_effect_captures_again_when_the_order_behind_it_changes() {
+    let wallpaper = TestElement::new(0, 0, SIZE, SIZE, true);
+    let effect = TestElement::effect(4, 4, 10, 10);
+    let far = TestElement::new(20, 20, 3, 3, false);
+    let near = TestElement::new(6, 6, 4, 4, false);
+    let mut other = near.clone();
+    other.geometry.loc = (8, 8).into();
+    let added = TestElement::new(0, 20, 2, 2, false);
+
+    let cases = [
+        // one of the two instances behind is gone and the other one comes to the front
+        (
+            vec![effect.clone(), near.clone(), other, wallpaper.clone()],
+            vec![near.clone(), effect.clone(), wallpaper.clone()],
+        ),
+        // the one behind comes to the front, while the effect is still the second one
+        (
+            vec![far.clone(), effect.clone(), near.clone(), wallpaper.clone()],
+            vec![added, near, effect.clone(), far, wallpaper],
+        ),
+    ];
+    for (before, after) in cases {
+        let mut tracker = tracker();
+        captures(&mut tracker, &before);
+        assert!(captures(&mut tracker, &before).is_empty());
+        assert_eq!(captures(&mut tracker, &after), vec![effect.id.clone()]);
+        assert!(captures(&mut tracker, &after).is_empty());
+    }
+}
+
+#[test]
+fn an_effect_does_not_capture_again_for_what_is_in_front() {
+    let mut tracker = tracker();
+    let wallpaper = TestElement::new(0, 0, SIZE, SIZE, true);
+    let effect = TestElement::effect(4, 4, 10, 10);
+    let popup = TestElement::new(6, 6, 3, 3, false);
+
+    captures(&mut tracker, &[effect.clone(), wallpaper.clone()]);
+    assert!(captures(&mut tracker, &[popup, effect, wallpaper]).is_empty());
+}
+
 /// Repainting only the damage of each frame has to leave the same picture as painting everything.
 #[test]
 fn painting_the_damage_equals_painting_everything() {
@@ -151,11 +217,13 @@ fn painting_the_damage_equals_painting_everything() {
         let mut tracker = tracker();
         let mut elements = vec![TestElement::new(0, 0, SIZE, SIZE, true)];
         let mut painted = vec![Vec::new(); (SIZE * SIZE) as usize];
+        // what each effect has captured of every pixel
+        let mut captured = HashMap::<Id, Vec<Vec<_>>>::new();
 
         for frame in 0..30 {
             for _ in 0..random(4) {
                 let at = random(elements.len() + 1);
-                match random(6) {
+                match random(7) {
                     0 | 1 => {
                         let (x, y) = (random(20) as i32 - 2, random(20) as i32 - 2);
                         let (w, h) = (1 + random(14) as i32, 1 + random(14) as i32);
@@ -168,11 +236,17 @@ fn painting_the_damage_equals_painting_everything() {
                         let element = elements.remove(at);
                         elements.insert(random(elements.len() + 1), element);
                     }
-                    4 if at < elements.len() => {
+                    // there is always a capture for each instance of an effect
+                    4 if at < elements.len() && !elements[at].effect => {
                         // another instance of the same element, somewhere else
                         let mut instance = elements[at].clone();
                         instance.geometry.loc = (random(20) as i32, random(20) as i32).into();
                         elements.insert(random(elements.len() + 1), instance);
+                    }
+                    5 => {
+                        let (x, y) = (random(20) as i32 - 2, random(20) as i32 - 2);
+                        let (w, h) = (1 + random(14) as i32, 1 + random(14) as i32);
+                        elements.insert(at, TestElement::effect(x, y, w, h));
                     }
                     _ if at < elements.len() => {
                         let id = elements[at].id.clone();
@@ -184,7 +258,25 @@ fn painting_the_damage_equals_painting_everything() {
                 }
             }
 
-            let damage = damage(&mut tracker, &elements);
+            let (damage, states) = tracker.damage_output(1, &elements).unwrap();
+            let damage = damage.cloned().unwrap_or_default();
+            for (at, effect) in elements.iter().enumerate().filter(|(_, e)| e.effect) {
+                if !states.element_was_presented(effect.id.clone()) {
+                    captured.remove(&effect.id);
+                    continue;
+                }
+                let behind: Vec<_> = pixels().map(|p| seen(&elements[at + 1..], p)).collect();
+                if states.states[&effect.id].needs_capture {
+                    captured.insert(effect.id.clone(), behind);
+                    continue;
+                }
+                for ((pixel, now), before) in pixels().zip(&behind).zip(&captured[&effect.id]) {
+                    let covered = elements[..at].iter().any(|e| e.opaque && e.geometry.contains(pixel));
+                    if effect.geometry.contains(pixel) && !covered {
+                        assert_eq!(before, now, "effect, frame {frame}, {pixel:?}");
+                    }
+                }
+            }
             for (pixel, painted) in pixels().zip(&mut painted) {
                 let expected = seen(&elements, pixel);
                 if damage.iter().any(|d| d.contains(pixel)) {

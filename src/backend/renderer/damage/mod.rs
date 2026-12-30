@@ -136,6 +136,7 @@ struct ElementInstanceState {
 
 impl ElementInstanceState {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn matches(
         &self,
         src: Rectangle<f64, BufferCoords>,
@@ -168,6 +169,7 @@ const NO_RANK: usize = usize::MAX;
 
 impl ElementState {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn instance_matches(
         &self,
         src: Rectangle<f64, BufferCoords>,
@@ -612,9 +614,8 @@ impl OutputDamageTracker {
         );
 
         self.rank_last_elements();
-        self.damage_elements(output_scale, output_geo, render_elements);
-
-        let mut force_effect_redraw = false;
+        // what is behind a framebuffer effect may be different even if nothing pushed damage after it
+        let mut force_effect_redraw = self.damage_elements(output_scale, output_geo, render_elements);
 
         // add the damage for elements gone that are not covered an opaque region
         let mut elements_gone = self
@@ -862,14 +863,19 @@ impl OutputDamageTracker {
     }
 
     /// Collect the damage of the elements to render, from front to back
+    ///
+    /// Returns `true` if the order or the number of instances of the elements which were already
+    /// rendered changed.
     fn damage_elements<E>(
         &mut self,
         output_scale: Scale<f64>,
         output_geo: Rectangle<i32, Physical>,
         render_elements: &[&E],
-    ) where
+    ) -> bool
+    where
         E: Element,
     {
+        let mut reordered = false;
         let mut next_rank = 0;
         for (element, last_index) in render_elements.iter().zip(&self.element_last_index) {
             let element_geometry = element.geometry(output_scale);
@@ -879,6 +885,14 @@ impl OutputDamageTracker {
             let is_ranked = element_last_state
                 .and_then(|state| state.last_instances.first())
                 .is_some_and(|instance| self.last_ranks[instance.last_z_index] != NO_RANK);
+
+            reordered |= element_last_state.is_some_and(|state| {
+                !is_ranked
+                    || state
+                        .last_instances
+                        .iter()
+                        .all(|instance| self.last_ranks[instance.last_z_index] != next_rank)
+            });
 
             self.element_damage_index.push(self.damage.len());
 
@@ -920,6 +934,7 @@ impl OutputDamageTracker {
                 }
             }
         }
+        reordered
     }
 
     #[instrument(level = "trace", parent = &self.span, skip(renderer, framebuffer, render_elements, clear_color, states))]
