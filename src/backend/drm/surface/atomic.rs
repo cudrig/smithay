@@ -980,9 +980,21 @@ impl AtomicDrmSurface {
         req.reset_crtc(self.crtc)?;
         std::mem::drop(current);
 
+        // Without NONBLOCK, nvidia-drm waits up to 3s for the flip event of this very commit, and
+        // sometimes that event only arrives once the wait gives up. Nobody needs it here, so do not
+        // wait for it. A flip still in flight is answered with EBUSY: then block, as there is no
+        // other way to know when the crtc is free.
+        let req = req.build()?;
         let res = self
             .fd
-            .atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req.build()?)
+            .atomic_commit(
+                AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::NONBLOCK,
+                req.clone(),
+            )
+            .or_else(|err| {
+                debug!(?err, "Non-blocking clear was refused, retrying with a blocking commit");
+                self.fd.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
+            })
             .map_err(|source| {
                 Error::Access(AccessError {
                     errmsg: "Failed to commit on clear_state",
