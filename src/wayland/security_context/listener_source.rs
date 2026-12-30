@@ -6,6 +6,7 @@ use calloop::{
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
+    net::{Shutdown, shutdown},
 };
 use std::{
     io::{self, PipeReader, PipeWriter},
@@ -39,8 +40,17 @@ pub struct SecurityContextListenerSource {
     ready: PingSource,
     wake: Ping,
     close_fd: Generic<OwnedFd>,
+    /// The socket of the thread, to end an `accept` that the client made block.
+    listener: UnixListener,
     /// Closing it ends the thread.
     _running: PipeWriter,
+}
+
+impl Drop for SecurityContextListenerSource {
+    fn drop(&mut self) {
+        // Nobody else accepts from it: the client gave it for this context.
+        let _ = shutdown(&self.listener, Shutdown::Both);
+    }
 }
 
 impl SecurityContextListenerSource {
@@ -49,6 +59,7 @@ impl SecurityContextListenerSource {
         let (stopped, running) = io::pipe()?;
         let (wake, ready) = make_ping()?;
         let (sender, accepted) = sync_channel(QUEUE);
+        let listener = listen_fd.try_clone()?;
         let thread_wake = wake.clone();
         thread::Builder::new()
             .name("sandbox-accept".into())
@@ -62,14 +73,13 @@ impl SecurityContextListenerSource {
             ready,
             wake,
             close_fd,
+            listener,
             _running: running,
         })
     }
 }
 
-/// Accepts connections until the source is dropped.
-///
-/// If the client makes `accept` block, the thread ends with the next connection after that.
+/// Accepts connections until the source is dropped, which also ends an `accept` that the client made block.
 fn accept_connections(
     listener: UnixListener,
     stopped: PipeReader,
