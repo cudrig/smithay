@@ -166,13 +166,15 @@ where
                 id,
                 output: wl_output,
             } => {
-                let output = Output::from_resource(&wl_output).unwrap();
-                let mut inner = output.inner.0.lock().unwrap();
-
-                if inner.xdg_output.is_none() {
-                    inner.xdg_output = Some(XdgOutput::new(&inner));
-                }
-                let xdg_output = inner.xdg_output.as_ref().unwrap();
+                // The output can be gone while the client still holds its wl_output. The
+                // xdg_output is then inert: it exists, but never receives any event.
+                let xdg_output = Output::from_resource(&wl_output).map(|output| {
+                    let mut inner = output.inner.0.lock().unwrap();
+                    if inner.xdg_output.is_none() {
+                        inner.xdg_output = Some(XdgOutput::new(&inner));
+                    }
+                    inner.xdg_output.clone().unwrap()
+                });
 
                 let client_scale = state.client_compositor_state(client).clone_client_scale();
                 let id = data_init.init(
@@ -184,7 +186,9 @@ where
                     },
                 );
 
-                xdg_output.add_instance(&id, &wl_output);
+                if let Some(xdg_output) = xdg_output {
+                    xdg_output.add_instance(&id, &wl_output);
+                }
             }
             zxdg_output_manager_v1::Request::Destroy => {}
             _ => {}
@@ -195,7 +199,8 @@ where
 /// User data of Xdg Output
 #[derive(Debug)]
 pub struct XdgOutputUserData {
-    xdg_output: XdgOutput,
+    /// `None` if the output was already gone when the client asked for it
+    xdg_output: Option<XdgOutput>,
     pub(super) last_client_scale: AtomicF64,
     pub(super) client_scale: Arc<AtomicF64>,
 }
@@ -218,11 +223,13 @@ impl<D> Dispatch2<ZxdgOutputV1, D> for XdgOutputUserData {
         _client_id: wayland_server::backend::ClientId,
         xdg_output: &ZxdgOutputV1,
     ) {
-        self.xdg_output
-            .inner
-            .lock()
-            .unwrap()
-            .instances
-            .retain(|o| o.id() != xdg_output.id());
+        if let Some(output) = self.xdg_output.as_ref() {
+            output
+                .inner
+                .lock()
+                .unwrap()
+                .instances
+                .retain(|o| o.id() != xdg_output.id());
+        }
     }
 }
