@@ -142,14 +142,15 @@ impl ElementInstanceState {
         geometry: Rectangle<i32, Physical>,
         transform: Transform,
         alpha: f32,
-        z_index: usize,
+        rank: usize,
+        last_ranks: &[usize],
         is_framebuffer_effect: bool,
     ) -> bool {
         self.last_src == src
             && self.last_geometry == geometry
             && self.last_transform == transform
             && self.last_alpha == alpha
-            && self.last_z_index == z_index
+            && last_ranks[self.last_z_index] == rank
             && self.last_is_framebuffer_effect == is_framebuffer_effect
     }
 }
@@ -158,7 +159,12 @@ impl ElementInstanceState {
 struct ElementState {
     last_commit: CommitCounter,
     last_instances: SmallVec<[ElementInstanceState; 1]>,
+    /// Instances found so far while going through the elements of the current render
+    current_instances: usize,
 }
+
+/// Rank of an element that does not take part in the comparison of the order
+const NO_RANK: usize = usize::MAX;
 
 impl ElementState {
     #[inline]
@@ -168,12 +174,21 @@ impl ElementState {
         geometry: Rectangle<i32, Physical>,
         transform: Transform,
         alpha: f32,
-        z_index: usize,
+        rank: usize,
+        last_ranks: &[usize],
         is_framebuffer_effect: bool,
     ) -> bool {
-        self.last_instances
-            .iter()
-            .any(|instance| instance.matches(src, geometry, transform, alpha, z_index, is_framebuffer_effect))
+        self.last_instances.iter().any(|instance| {
+            instance.matches(
+                src,
+                geometry,
+                transform,
+                alpha,
+                rank,
+                last_ranks,
+                is_framebuffer_effect,
+            )
+        })
     }
 }
 
@@ -199,6 +214,10 @@ pub struct OutputDamageTracker {
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     opaque_regions_index: Vec<Range<usize>>,
     element_damage_index: Vec<usize>,
+    // where to find each element of the current render in the last state
+    element_last_index: Vec<Option<usize>>,
+    // rank of each instance of the last state, by its z-index
+    last_ranks: Vec<usize>,
     element_opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_visible_area_workhouse: Vec<Rectangle<i32, Physical>>,
     span: tracing::Span,
@@ -265,6 +284,8 @@ impl OutputDamageTracker {
             opaque_regions: Default::default(),
             opaque_regions_index: Default::default(),
             element_damage_index: Default::default(),
+            element_last_index: Default::default(),
+            last_ranks: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
             span: info_span!("renderer_damage"),
@@ -285,6 +306,8 @@ impl OutputDamageTracker {
             opaque_regions: Default::default(),
             opaque_regions_index: Default::default(),
             element_damage_index: Default::default(),
+            element_last_index: Default::default(),
+            last_ranks: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
             last_state: Default::default(),
@@ -308,6 +331,8 @@ impl OutputDamageTracker {
             opaque_regions: Default::default(),
             opaque_regions_index: Default::default(),
             element_damage_index: Default::default(),
+            element_last_index: Default::default(),
+            last_ranks: Default::default(),
             element_visible_area_workhouse: Default::default(),
             last_state: Default::default(),
         }
@@ -490,6 +515,7 @@ impl OutputDamageTracker {
         self.opaque_regions.clear();
         self.opaque_regions_index.clear();
         self.element_damage_index.clear();
+        self.element_last_index.clear();
 
         let mut element_render_states = RenderElementStates {
             states: HashMap::with_capacity(elements.len()),
@@ -499,7 +525,6 @@ impl OutputDamageTracker {
         let mut element_damage = std::mem::take(&mut self.element_damage);
 
         let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
-        let mut render_element_z_index = 0;
         for element in elements.iter() {
             let element_id = element.id();
             let element_loc = element.geometry(output_scale).loc;
@@ -534,52 +559,14 @@ impl OutputDamageTracker {
                 continue;
             }
 
-            let element_src = element.src();
-            let element_geometry = element.geometry(output_scale);
-            let element_transform = element.transform();
-            let element_alpha = element.alpha();
-            let element_last_state = self.last_state.elements.get(element.id());
             let element_is_framebuffer_effect = element.is_framebuffer_effect();
 
-            self.element_damage_index.push(self.damage.len());
-            if element_last_state
-                .map(|s| {
-                    !s.instance_matches(
-                        element_src,
-                        element_geometry,
-                        element_transform,
-                        element_alpha,
-                        render_element_z_index,
-                        element_is_framebuffer_effect,
-                    )
-                })
-                .unwrap_or(true)
-            {
-                if let Some(intersection) = element_geometry.intersection(output_geo) {
-                    self.damage.push(intersection);
-                }
-                if let Some(state) = element_last_state {
-                    self.damage.extend(
-                        state
-                            .last_instances
-                            .iter()
-                            .filter_map(|i| i.last_geometry.intersection(output_geo)),
-                    );
-                }
-            } else {
-                let element_output_damage = element
-                    .damage_since(
-                        output_scale,
-                        self.last_state.elements.get(element_id).map(|s| s.last_commit),
-                    )
-                    .into_iter()
-                    .map(|mut d| {
-                        d.loc += element_loc;
-                        d
-                    })
-                    .filter_map(|geo| geo.intersection(output_geo));
-                self.damage.extend(element_output_damage);
-            }
+            let element_last_state = self.last_state.elements.get_full_mut(element_id);
+            self.element_last_index
+                .push(element_last_state.map(|(index, _, state)| {
+                    state.current_instances += 1;
+                    index
+                }));
 
             let element_opaque_regions_start_index = self.opaque_regions.len();
             let element_opaque_regions = element
@@ -595,7 +582,6 @@ impl OutputDamageTracker {
             self.opaque_regions_index
                 .push(element_opaque_regions_start_index..element_opaque_regions_end_index);
 
-            render_element_z_index += 1;
             render_elements.push(element);
 
             if let Some(state) = element_render_states.states.get_mut(element_id) {
@@ -624,6 +610,9 @@ impl OutputDamageTracker {
             &mut self.element_visible_area_workhouse,
             &mut element_visible_area_workhouse,
         );
+
+        self.rank_last_elements();
+        self.damage_elements(output_scale, output_geo, render_elements);
 
         let mut force_effect_redraw = false;
 
@@ -817,6 +806,7 @@ impl OutputDamageTracker {
                                     last_z_index: z_index,
                                     last_is_framebuffer_effect: element_is_framebuffer_effect,
                                 }],
+                                current_instances: 0,
                             },
                         );
                     }
@@ -839,6 +829,97 @@ impl OutputDamageTracker {
         self.last_state.clear_color = clear_color;
 
         element_render_states
+    }
+
+    /// Rank the instances of the last state by their order, leaving out the elements which are not
+    /// rendered again with the same number of instances.
+    ///
+    /// Those left out damage their whole geometry on their own, so what is in front of or behind
+    /// them does not change because of them. If two of the others swap their order, the rank of at
+    /// least one of them changes, and its damage covers the area where they overlap.
+    fn rank_last_elements(&mut self) {
+        let instances = self
+            .last_state
+            .elements
+            .values()
+            .map(|state| state.last_instances.len())
+            .sum();
+        self.last_ranks.clear();
+        self.last_ranks.resize(instances, NO_RANK);
+
+        for state in self.last_state.elements.values_mut() {
+            if std::mem::take(&mut state.current_instances) == state.last_instances.len() {
+                for instance in &state.last_instances {
+                    self.last_ranks[instance.last_z_index] = 0;
+                }
+            }
+        }
+
+        let ranked = self.last_ranks.iter_mut().filter(|rank| **rank != NO_RANK);
+        for (rank, slot) in ranked.enumerate() {
+            *slot = rank;
+        }
+    }
+
+    /// Collect the damage of the elements to render, from front to back
+    fn damage_elements<E>(
+        &mut self,
+        output_scale: Scale<f64>,
+        output_geo: Rectangle<i32, Physical>,
+        render_elements: &[&E],
+    ) where
+        E: Element,
+    {
+        let mut next_rank = 0;
+        for (element, last_index) in render_elements.iter().zip(&self.element_last_index) {
+            let element_geometry = element.geometry(output_scale);
+            let element_last_state = last_index
+                .and_then(|index| self.last_state.elements.get_index(index))
+                .map(|(_, state)| state);
+            let is_ranked = element_last_state
+                .and_then(|state| state.last_instances.first())
+                .is_some_and(|instance| self.last_ranks[instance.last_z_index] != NO_RANK);
+
+            self.element_damage_index.push(self.damage.len());
+
+            let unchanged_state = element_last_state.filter(|state| {
+                is_ranked
+                    && state.instance_matches(
+                        element.src(),
+                        element_geometry,
+                        element.transform(),
+                        element.alpha(),
+                        next_rank,
+                        &self.last_ranks,
+                        element.is_framebuffer_effect(),
+                    )
+            });
+            if is_ranked {
+                next_rank += 1;
+            }
+
+            if let Some(state) = unchanged_state {
+                let element_output_damage = element
+                    .damage_since(output_scale, Some(state.last_commit))
+                    .into_iter()
+                    .map(|mut d| {
+                        d.loc += element_geometry.loc;
+                        d
+                    })
+                    .filter_map(|geo| geo.intersection(output_geo));
+                self.damage.extend(element_output_damage);
+            } else {
+                self.damage.extend(element_geometry.intersection(output_geo));
+                if let Some(state) = element_last_state {
+                    self.damage.extend(
+                        state
+                            .last_instances
+                            .iter()
+                            .filter_map(|i| i.last_geometry.intersection(output_geo)),
+                    );
+                }
+            }
+        }
     }
 
     #[instrument(level = "trace", parent = &self.span, skip(renderer, framebuffer, render_elements, clear_color, states))]
@@ -972,3 +1053,6 @@ impl OutputDamageTracker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
