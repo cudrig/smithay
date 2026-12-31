@@ -128,6 +128,21 @@ use shaper::DamageShaper;
 
 const MAX_AGE: usize = 4;
 
+/// How many rectangles the damage of a frame can have. Past that it is the box around them.
+///
+/// Every element is compared with each of them, and a client can damage as many as it wants in each of its
+/// surfaces: thousands by millions takes longer than painting everything again.
+const MAX_DAMAGE: usize = 1024;
+
+/// Keep `damage` within [`MAX_DAMAGE`].
+fn limit_damage(damage: &mut Vec<Rectangle<i32, Physical>>) {
+    if damage.len() > MAX_DAMAGE {
+        let around = Rectangle::bounding_box(damage.iter().flat_map(|rect| [rect.loc, rect.loc + rect.size]));
+        damage.clear();
+        damage.push(around);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ElementInstanceState {
     last_src: Rectangle<f64, BufferCoords>,
@@ -727,6 +742,8 @@ impl OutputDamageTracker {
             }
         }
 
+        limit_damage(&mut self.damage);
+
         // That is all completely new damage, which we need to store for subsequent renders
         let mut new_damage = self.damage.clone();
         new_damage.shrink_to_fit();
@@ -766,6 +783,8 @@ impl OutputDamageTracker {
         });
 
         self.damage_shaper.shape_damage(&mut self.damage);
+        // It can split them in more.
+        limit_damage(&mut self.damage);
 
         if self.damage.is_empty() {
             trace!("nothing damaged, exiting early");

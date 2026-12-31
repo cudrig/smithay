@@ -17,6 +17,8 @@ struct TestElement {
     geometry: Rectangle<i32, Physical>,
     opaque: bool,
     effect: bool,
+    /// In how many separate pixels of each side it changes, instead of everywhere
+    specks: Option<i32>,
 }
 
 impl TestElement {
@@ -27,6 +29,7 @@ impl TestElement {
             geometry: Rectangle::new((x, y).into(), (w, h).into()),
             opaque,
             effect: false,
+            specks: None,
         }
     }
 
@@ -58,6 +61,10 @@ impl Element for TestElement {
     fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
         if commit == Some(self.commit) {
             DamageSet::default()
+        } else if let Some(side) = self.specks {
+            (0..side * side)
+                .map(|i| Rectangle::new((i % side * 2, i / side * 2).into(), (1, 1).into()))
+                .collect()
         } else {
             DamageSet::from_slice(&[Rectangle::from_size(self.geometry.size)])
         }
@@ -203,6 +210,33 @@ fn an_effect_does_not_capture_again_for_what_is_in_front() {
 }
 
 /// Repainting only the damage of each frame has to leave the same picture as painting everything.
+#[test]
+fn the_damage_of_many_surfaces_together_is_limited() {
+    let mut tracker = OutputDamageTracker::new((400, 400), 1.0, Transform::Normal);
+    let mut elements: Vec<_> = (0..6)
+        .map(|i| TestElement {
+            specks: Some(30),
+            ..TestElement::new(i * 63, i * 5, 60, 60, false)
+        })
+        .collect();
+    damage(&mut tracker, &elements);
+    // what one changes stays as it is
+    elements[2].commit.increment();
+    assert_eq!(damage(&mut tracker, &elements).len(), 900);
+    // and all of them at once, also with what is left of the frames before, does not add up without end
+    for age in [1, 3] {
+        elements.iter_mut().for_each(|element| element.commit.increment());
+        let all = tracker.damage_output(age, &elements).unwrap().0.cloned().unwrap();
+        assert!(all.len() <= super::MAX_DAMAGE, "{} rectangles", all.len());
+        for element in &elements {
+            for speck in element.damage_since(1.0.into(), None) {
+                let speck = Rectangle::<i32, Physical>::new(speck.loc + element.geometry.loc, speck.size);
+                assert!(all.iter().any(|rect| rect.contains_rect(speck)), "{speck:?} is missing");
+            }
+        }
+    }
+}
+
 #[test]
 fn painting_the_damage_equals_painting_everything() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
