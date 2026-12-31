@@ -9,7 +9,7 @@ use crate::{
     input::Seat,
     wayland::{
         Dispatch2,
-        selection::{offer::OfferReplySource, seat_data::SeatData, source::SelectionSourceProvider},
+        selection::{OfferLimit, offer::OfferReplySource, seat_data::SeatData, source::SelectionSourceProvider},
     },
 };
 
@@ -26,6 +26,7 @@ pub struct SourceMetadata {
 #[derive(Debug)]
 pub struct PrimarySourceUserData {
     pub(crate) inner: Mutex<SourceMetadata>,
+    limit: OfferLimit,
     display_handle: DisplayHandle,
 }
 
@@ -33,6 +34,7 @@ impl PrimarySourceUserData {
     pub(super) fn new(display_handle: DisplayHandle) -> Self {
         Self {
             inner: Default::default(),
+            limit: Default::default(),
             display_handle,
         }
     }
@@ -57,7 +59,7 @@ where
 
         match request {
             primary_source::Request::Offer { mime_type } => {
-                data.mime_types.push(mime_type);
+                self.limit.add(&mut data.mime_types, mime_type);
             }
             primary_source::Request::Destroy => {}
             _ => unreachable!(),

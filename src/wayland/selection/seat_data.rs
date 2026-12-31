@@ -4,13 +4,15 @@ use wayland_server::{Client, DisplayHandle, Resource};
 
 use super::device::SelectionDevice;
 use super::offer::{OfferReplySource, SelectionOffer};
-use super::{SelectionHandler, SelectionTarget};
+use super::{MAX_DEVICES_PER_CLIENT, SelectionHandler, SelectionTarget};
 
 /// Seat data used to handle regular selection operations.
 ///
 /// The data is shared across primary, data device, and data control selections.
 pub(crate) struct SeatData<U: Clone + Sync + Send + 'static> {
     known_devices: Vec<SelectionDevice>,
+    /// The last client told that it has too many devices.
+    crowded: Option<Client>,
     clipboard_selection: Option<OfferReplySource<U>>,
     clipboard_selection_focus: Option<Client>,
     primary_selection: Option<OfferReplySource<U>>,
@@ -28,8 +30,20 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     }
 
     /// Register a new [SelectionDevice] into [SeatData].
+    ///
+    /// Past [`MAX_DEVICES_PER_CLIENT`] it is not registered: it never gets a selection.
     pub fn add_device(&mut self, device: SelectionDevice) {
-        self.known_devices.push(device);
+        let id = device.id();
+        let of_client = |other: &&SelectionDevice| other.id().same_client_as(&id);
+        if self.known_devices.iter().filter(of_client).count() < MAX_DEVICES_PER_CLIENT {
+            self.known_devices.push(device);
+            return;
+        }
+        let client = device.client();
+        if client != self.crowded {
+            tracing::warn!("A client has too many selection devices, the rest get nothing");
+            self.crowded = client;
+        }
     }
 
     /// Get the iterator over [`WlDataDevice`]. Mostly used for the drag and drop handling.
@@ -219,6 +233,7 @@ impl<U: Clone + Send + Sync + 'static> Default for SeatData<U> {
     fn default() -> Self {
         Self {
             known_devices: Vec::new(),
+            crowded: None,
             clipboard_selection: None,
             clipboard_selection_focus: None,
             primary_selection: None,

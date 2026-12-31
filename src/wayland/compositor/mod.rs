@@ -650,6 +650,14 @@ impl CompositorClientState {
         }
     }
 
+    /// How many commits of this client wait for a blocker, or for an earlier commit that does.
+    ///
+    /// All of them are gone over with each commit of the client, and nothing limits how many it can
+    /// have: past a number that makes no sense, the compositor should disconnect it.
+    pub fn waiting_commits(&self) -> usize {
+        self.queue.lock().unwrap().as_ref().map_or(0, TransactionQueue::len)
+    }
+
     /// Set an additionally mapping between smithay's `Logical` coordinate space
     /// and this clients logical coordinate space.
     ///

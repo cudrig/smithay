@@ -21,6 +21,7 @@ use crate::input::{
 };
 use crate::utils::{IsAlive, alive_tracker::AliveTracker};
 use crate::wayland::Dispatch2;
+use crate::wayland::selection::OfferLimit;
 use crate::wayland::selection::offer::OfferReplySource;
 use crate::wayland::selection::seat_data::SeatData;
 use crate::wayland::selection::source::SelectionSourceProvider;
@@ -31,6 +32,7 @@ use super::DataDeviceHandler;
 #[derive(Debug)]
 pub struct DataSourceUserData {
     pub(crate) inner: Mutex<SourceMetadata>,
+    limit: OfferLimit,
     alive_tracker: AliveTracker,
     display_handle: DisplayHandle,
 }
@@ -39,6 +41,7 @@ impl DataSourceUserData {
     pub(super) fn new(display_handle: DisplayHandle) -> Self {
         Self {
             inner: Default::default(),
+            limit: Default::default(),
             alive_tracker: Default::default(),
             display_handle,
         }
@@ -63,7 +66,7 @@ where
 
         match request {
             wl_data_source::Request::Offer { mime_type } => {
-                data.mime_types.push(mime_type);
+                self.limit.add(&mut data.mime_types, mime_type);
             }
             wl_data_source::Request::SetActions { dnd_actions } => match dnd_actions {
                 wayland_server::WEnum::Value(dnd_actions) => {

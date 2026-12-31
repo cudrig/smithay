@@ -11,7 +11,10 @@
 //! - The [`wlr_data_control`](wlr_data_control/index.html) module to hook data control into
 //!   clipboard and primary selection
 
-use std::os::unix::io::OwnedFd;
+use std::{
+    os::unix::io::OwnedFd,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::input::{Seat, SeatHandler};
 
@@ -49,6 +52,41 @@ pub trait SelectionHandler: Sized + SeatHandler {
         seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
+    }
+}
+
+/// Formats that a source can offer: what a client offers is sent to each one that gets the selection.
+pub const MAX_MIME_TYPES: usize = 256;
+
+/// What the names of the formats of a source can take together, in bytes.
+pub const MAX_MIME_TYPES_SIZE: usize = 64 * 1024;
+
+/// Devices of a client that get the selections of a seat.
+pub const MAX_DEVICES_PER_CLIENT: usize = 64;
+
+/// Adds to a source what its client offers, within [`MAX_MIME_TYPES`] and [`MAX_MIME_TYPES_SIZE`].
+///
+/// From the first format that does not fit, the rest are not offered.
+#[derive(Debug, Default)]
+pub(crate) struct OfferLimit {
+    full: AtomicBool,
+}
+
+impl OfferLimit {
+    pub fn add(&self, mime_types: &mut Vec<String>, mime_type: String) {
+        if self.full.load(Ordering::Relaxed) {
+            return;
+        }
+        let size = mime_types.iter().map(String::len).sum::<usize>() + mime_type.len();
+        if mime_types.len() < MAX_MIME_TYPES && size <= MAX_MIME_TYPES_SIZE {
+            mime_types.push(mime_type);
+        } else {
+            self.full.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                formats = mime_types.len(),
+                "A selection offers too many formats, the rest are ignored"
+            );
+        }
     }
 }
 
@@ -107,4 +145,30 @@ pub(crate) mod private {
     }
 
     pub(crate) use selection_dispatch;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_formats_of_a_source_have_a_limit() {
+        let (limit, mut formats) = (OfferLimit::default(), Vec::new());
+        for i in 0..MAX_MIME_TYPES + 10 {
+            limit.add(&mut formats, format!("text/{i}"));
+        }
+        assert_eq!(formats.len(), MAX_MIME_TYPES);
+        assert_eq!(formats.last(), Some(&format!("text/{}", MAX_MIME_TYPES - 1)));
+    }
+
+    #[test]
+    fn what_comes_after_a_format_that_does_not_fit_is_not_offered() {
+        let (limit, mut formats) = (OfferLimit::default(), Vec::new());
+        limit.add(&mut formats, "a".repeat(MAX_MIME_TYPES_SIZE - 1));
+        limit.add(&mut formats, "b".into());
+        assert_eq!(formats.len(), 2);
+        limit.add(&mut formats, "c".into());
+        limit.add(&mut formats, String::new());
+        assert_eq!(formats.len(), 2);
+    }
 }

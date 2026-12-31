@@ -7,6 +7,7 @@ use wayland_server::backend::ClientId;
 use crate::input::Seat;
 use crate::wayland::Dispatch2;
 use crate::wayland::selection::SelectionTarget;
+use crate::wayland::selection::OfferLimit;
 use crate::wayland::selection::offer::OfferReplySource;
 use crate::wayland::selection::seat_data::SeatData;
 use crate::wayland::selection::source::SelectionSourceProvider;
@@ -21,6 +22,7 @@ use super::DataControlHandler;
 #[derive(Debug)]
 pub struct ExtDataControlSourceUserData {
     pub(crate) inner: Mutex<SourceMetadata>,
+    limit: OfferLimit,
     display_handle: DisplayHandle,
 }
 
@@ -28,6 +30,7 @@ impl ExtDataControlSourceUserData {
     pub(crate) fn new(display_handle: DisplayHandle) -> Self {
         Self {
             inner: Default::default(),
+            limit: Default::default(),
             display_handle,
         }
     }
@@ -57,7 +60,7 @@ where
         match request {
             ext_data_control_source_v1::Request::Offer { mime_type } => {
                 let mut data = self.inner.lock().unwrap();
-                data.mime_types.push(mime_type);
+                self.limit.add(&mut data.mime_types, mime_type);
             }
             ext_data_control_source_v1::Request::Destroy => (),
             _ => unreachable!(),
