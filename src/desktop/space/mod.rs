@@ -8,7 +8,7 @@ use crate::{
         element::{AsRenderElements, RenderElement, Wrap},
     },
     output::{Output, OutputModeSource, OutputNoMode},
-    utils::{IsAlive, Logical, Point, Rectangle, Scale, Transform},
+    utils::{IdMap, IsAlive, Logical, Point, Rectangle, Scale, Transform},
 };
 #[cfg(feature = "wayland_frontend")]
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     desktop::{LayerSurface, WindowSurfaceType, layer_map_for_output},
     wayland::shell::wlr_layer::Layer,
 };
-use std::{collections::HashMap, fmt};
+use std::fmt;
 use tracing::{debug, debug_span, instrument};
 #[cfg(feature = "wayland_frontend")]
 use wayland_server::protocol::wl_surface::WlSurface;
@@ -38,7 +38,7 @@ crate::utils::ids::id_gen!(space_id);
 struct InnerElement<E> {
     element: E,
     location: Point<i32, Logical>,
-    outputs: HashMap<Output, Rectangle<i32, Logical>>,
+    outputs: IdMap<Output, Rectangle<i32, Logical>>,
 }
 
 /// Represents two dimensional plane to map windows and outputs upon.
@@ -153,7 +153,7 @@ impl<E: SpaceElement + PartialEq> Space<E> {
         let outputs = if let Some(pos) = self.elements.iter().position(|inner| inner.element == element) {
             self.elements.remove(pos).outputs
         } else {
-            HashMap::new()
+            IdMap::default()
         };
 
         InnerElement {
@@ -317,6 +317,15 @@ impl<E: SpaceElement + PartialEq> Space<E> {
             let map = layer_map_for_output(o);
             map.layer_for_surface(surface, surface_type).cloned()
         })
+    }
+
+    /// Iterator over all mapped [`SpaceElement`]s of this space with their location, from back to front.
+    ///
+    /// Asking for the [location](Self::element_location) of each one looks for it in all of them.
+    pub fn elements_with_location(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&E, Point<i32, Logical>)> + ExactSizeIterator {
+        self.elements.iter().map(|e| (&e.element, e.location))
     }
 
     /// Returns the location of a [`SpaceElement`] inside the Space.

@@ -329,6 +329,12 @@ pub struct SurfacePresentationFeedback {
 }
 
 impl SurfacePresentationFeedback {
+    /// If there is any feedback to give for what was committed last.
+    fn is_wanted(states: &SurfaceData) -> bool {
+        let mut guard = states.cached_state.get::<PresentationFeedbackCachedState>();
+        !guard.current().callbacks.is_empty()
+    }
+
     /// Create a [`SurfacePresentationFeedback`] from the surface states.
     ///
     /// Returns `None` if the surface has no stored presentation feedback
@@ -459,6 +465,11 @@ pub fn take_presentation_feedback_surface_tree<F1, F2>(
         (),
         |_, _, &()| TraversalAction::DoChildren(()),
         |surface, states, &()| {
+            // Almost no surface asks for it in a given frame.
+            if !SurfacePresentationFeedback::is_wanted(states) {
+                return;
+            }
+
             let on_primary_scanout_output = primary_scan_out_output(surface, states)
                 .map(|preferred_output| preferred_output == output_feedback.output)
                 .unwrap_or(false);

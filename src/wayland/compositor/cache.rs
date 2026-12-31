@@ -24,6 +24,7 @@
 // and described in `transaction.rs`.
 
 use std::{
+    any::TypeId,
     collections::VecDeque,
     sync::{Mutex, MutexGuard},
 };
@@ -150,7 +151,8 @@ impl<T: Cacheable + 'static> Cache for Mutex<CachedState<T>> {
 /// same time, but accessing the same value multiple times will cause a deadlock.
 /// The stored values are initialized lazily the first time [`get`][Self::get] is invoked with this type as argument.
 pub struct MultiCache {
-    caches: appendlist::AppendList<Box<dyn Cache + Send>>,
+    /// With the type of each state next to it, to find one without asking them all through a pointer.
+    caches: appendlist::AppendList<(TypeId, Box<dyn Cache + Send>)>,
 }
 
 impl std::fmt::Debug for MultiCache {
@@ -167,15 +169,14 @@ impl MultiCache {
     }
 
     fn find_or_insert<T: Cacheable + Send + 'static>(&self) -> &Mutex<CachedState<T>> {
-        for cache in &self.caches {
-            if let Some(v) = (**cache).as_any().downcast_ref() {
-                return v;
-            }
+        let type_id = TypeId::of::<T>();
+        if let Some((_, cache)) = self.caches.iter().find(|(id, _)| *id == type_id) {
+            return (**cache).as_any().downcast_ref().unwrap();
         }
         // if we reach here, then the value is not yet in the list, insert it
         self.caches
-            .push(Box::new(Mutex::new(CachedState::<T>::default())) as Box<_>);
-        (*self.caches[self.caches.len() - 1])
+            .push((type_id, Box::new(Mutex::new(CachedState::<T>::default()))));
+        (*self.caches[self.caches.len() - 1].1)
             .as_any()
             .downcast_ref()
             .unwrap()
@@ -188,9 +189,7 @@ impl MultiCache {
 
     /// Check if the container currently contains values for type `T`
     pub fn has<T: Cacheable + Send + 'static>(&self) -> bool {
-        self.caches
-            .iter()
-            .any(|c| (**c).as_any().is::<Mutex<CachedState<T>>>())
+        self.caches.iter().any(|(id, _)| *id == TypeId::of::<T>())
     }
 
     /// Commits the pending state, invoking Cacheable::commit()
@@ -206,7 +205,7 @@ impl MultiCache {
     pub(crate) fn commit(&mut self, commit_id: Option<Serial>, dh: &DisplayHandle) {
         // none of the underlying borrow_mut() can panic, as we hold
         // a &mut reference to the container, non are borrowed.
-        for cache in &self.caches {
+        for (_, cache) in &self.caches {
             cache.commit(commit_id, dh);
         }
     }
@@ -217,7 +216,7 @@ impl MultiCache {
     pub(crate) fn apply_state(&self, commit_id: Serial, dh: &DisplayHandle) {
         // none of the underlying borrow_mut() can panic, as we hold
         // a &mut reference to the container, non are borrowed.
-        for cache in &self.caches {
+        for (_, cache) in &self.caches {
             cache.apply_state(commit_id, dh);
         }
     }

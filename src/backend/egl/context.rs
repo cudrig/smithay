@@ -352,7 +352,7 @@ impl EGLContext {
         })
     }
 
-    /// Makes the OpenGL context the current context in the current thread with no surface bound.
+    /// Makes the OpenGL context the current context in the current thread. If it was not, with no surface bound.
     ///
     /// # Safety
     ///
@@ -361,6 +361,11 @@ impl EGLContext {
     #[instrument(level = "trace", skip_all, parent = &self.span, err)]
     #[profiling::function]
     pub unsafe fn make_current(&self) -> Result<(), MakeCurrentError> {
+        // Asked for before every draw: it is not free, even when nothing changes. A surface that is
+        // current too is not in the way of drawing somewhere else.
+        if self.is_current() {
+            return Ok(());
+        }
         wrap_egl_call_bool(|| unsafe {
             ffi::egl::MakeCurrent(
                 **self.display.get_display_handle(),

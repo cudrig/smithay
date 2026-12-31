@@ -40,11 +40,18 @@ pub enum WindowSurface {
     X11(X11Surface),
 }
 
+/// What a window occupies, as of its last commit: both are asked for many times per frame.
+#[derive(Debug, Default)]
+struct Extents {
+    bbox: Rectangle<i32, Logical>,
+    geometry: Rectangle<i32, Logical>,
+}
+
 #[derive(Debug)]
 pub(crate) struct WindowInner {
     pub(crate) id: usize,
     surface: WindowSurface,
-    bbox: Mutex<Rectangle<i32, Logical>>,
+    extents: Mutex<Extents>,
     pub(crate) z_index: AtomicU8,
     user_data: UserDataMap,
 }
@@ -187,7 +194,7 @@ impl Window {
         Window(Arc::new(WindowInner {
             id,
             surface: WindowSurface::Wayland(toplevel),
-            bbox: Mutex::new(Rectangle::zero()),
+            extents: Mutex::new(Extents::default()),
             z_index: AtomicU8::new(RenderZindex::Shell as u8),
             user_data: UserDataMap::new(),
         }))
@@ -201,7 +208,7 @@ impl Window {
         Window(Arc::new(WindowInner {
             id,
             surface: WindowSurface::X11(surface),
-            bbox: Mutex::new(Rectangle::zero()),
+            extents: Mutex::new(Extents::default()),
             z_index: AtomicU8::new(RenderZindex::Shell as u8),
             user_data: UserDataMap::new(),
         }))
@@ -228,19 +235,7 @@ impl Window {
     /// Returns the geometry of this window.
     pub fn geometry(&self) -> Rectangle<i32, Logical> {
         match self.underlying_surface() {
-            WindowSurface::Wayland(s) => {
-                let bbox = self.bbox();
-                // It's the set geometry clamped to the bounding box with the full bounding box as the fallback.
-                with_states(s.wl_surface(), |states| {
-                    states
-                        .cached_state
-                        .get::<SurfaceCachedState>()
-                        .current()
-                        .geometry
-                        .and_then(|geo| geo.intersection(bbox))
-                })
-                .unwrap_or(bbox)
-            }
+            WindowSurface::Wayland(_) => self.0.extents.lock().unwrap().geometry,
 
             #[cfg(feature = "xwayland")]
             WindowSurface::X11(s) => SpaceElement::geometry(s),
@@ -250,7 +245,7 @@ impl Window {
     /// Returns a bounding box over this window and its children.
     pub fn bbox(&self) -> Rectangle<i32, Logical> {
         match &self.0.surface {
-            WindowSurface::Wayland(_) => *self.0.bbox.lock().unwrap(),
+            WindowSurface::Wayland(_) => self.0.extents.lock().unwrap().bbox,
             #[cfg(feature = "xwayland")]
             WindowSurface::X11(s) => s.bbox(),
         }
@@ -422,7 +417,18 @@ impl Window {
     /// to correctly update the bounding box of this window.
     pub fn on_commit(&self) {
         if let Some(surface) = self.wl_surface() {
-            *self.0.bbox.lock().unwrap() = bbox_from_surface_tree(&surface, (0, 0));
+            let bbox = bbox_from_surface_tree(&surface, (0, 0));
+            // It's the set geometry clamped to the bounding box with the full bounding box as the fallback.
+            let geometry = with_states(&surface, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceCachedState>()
+                    .current()
+                    .geometry
+                    .and_then(|geo| geo.intersection(bbox))
+            })
+            .unwrap_or(bbox);
+            *self.0.extents.lock().unwrap() = Extents { bbox, geometry };
         }
     }
 
