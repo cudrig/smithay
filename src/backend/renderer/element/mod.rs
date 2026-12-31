@@ -20,7 +20,6 @@
 //! damage tracking.
 
 use std::{
-    collections::HashMap,
     sync::{Arc, Weak},
 };
 
@@ -29,7 +28,9 @@ use wayland_server::{Resource, backend::ObjectId};
 
 use crate::{
     output::{Output, WeakOutput},
-    utils::{Buffer as BufferCoords, Physical, Point, Rectangle, Scale, Transform, user_data::UserDataMap},
+    utils::{
+        Buffer as BufferCoords, IdMap, Physical, Point, Rectangle, Scale, Transform, user_data::UserDataMap,
+    },
 };
 
 #[cfg(feature = "wayland_frontend")]
@@ -460,7 +461,7 @@ pub fn default_primary_scanout_output_compare<'a>(
 #[derive(Default, Debug, Clone)]
 pub struct RenderElementStates {
     /// Holds the render states of the elements
-    pub states: HashMap<Id, RenderElementState>,
+    pub states: IdMap<Id, RenderElementState>,
 }
 
 impl RenderElementStates {

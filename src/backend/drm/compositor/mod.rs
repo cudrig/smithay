@@ -125,7 +125,7 @@
 //! }
 //! ```
 use std::{
-    collections::HashMap,
+    hash::BuildHasherDefault,
     fmt::Debug,
     io::ErrorKind,
     os::unix::io::{AsFd, OwnedFd},
@@ -170,7 +170,10 @@ use crate::{
         },
     },
     output::OutputModeSource,
-    utils::{Buffer as BufferCoords, DevPath, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{
+        Buffer as BufferCoords, DevPath, IdHasher, IdMap, Physical, Point, Rectangle, Scale, Size, Transform,
+        Uncovered,
+    },
     wayland::{shm, single_pixel_buffer},
 };
 
@@ -387,6 +390,8 @@ struct ElementInstanceState {
     active_planes: PlanesSnapshot,
     failed_planes: PlanesSnapshot,
 }
+
+type ElementStates<B> = IndexMap<Id, ElementState<B>, BuildHasherDefault<IdHasher>>;
 
 #[derive(Debug)]
 struct ElementState<B: Framebuffer> {
@@ -1076,10 +1081,10 @@ where
     cursor_size: Size<i32, Physical>,
     cursor_state: Option<CursorState<G>>,
 
-    element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
-    previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
-    opaque_regions: Vec<Rectangle<i32, Physical>>,
+    element_states: ElementStates<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
+    previous_element_states: ElementStates<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
     element_opaque_regions_workhouse: Vec<Rectangle<i32, Physical>>,
+    uncovered: Uncovered,
 
     debug_flags: DebugFlags,
     span: tracing::Span,
@@ -1262,10 +1267,10 @@ where
                         output_mode_source,
                         planes,
                         overlay_plane_element_ids,
-                        element_states: IndexMap::new(),
-                        previous_element_states: IndexMap::new(),
-                        opaque_regions: Vec::new(),
+                        element_states: ElementStates::default(),
+                        previous_element_states: ElementStates::default(),
                         element_opaque_regions_workhouse: Vec::new(),
+                        uncovered: Uncovered::default(),
                         supports_fencing,
                         debug_flags: DebugFlags::empty(),
                         span,
@@ -1444,10 +1449,10 @@ where
             output_mode_source,
             planes,
             overlay_plane_element_ids,
-            element_states: IndexMap::new(),
-            previous_element_states: IndexMap::new(),
-            opaque_regions: Vec::new(),
+            element_states: ElementStates::default(),
+            previous_element_states: ElementStates::default(),
             element_opaque_regions_workhouse: Vec::new(),
+            uncovered: Uncovered::default(),
             supports_fencing,
             debug_flags: DebugFlags::empty(),
             span,
@@ -1767,12 +1772,11 @@ where
             .unwrap()
             .clone();
 
-        let mut opaque_regions: Vec<Rectangle<i32, Physical>> = std::mem::take(&mut self.opaque_regions);
         std::mem::swap(&mut self.previous_element_states, &mut self.element_states);
         let mut element_states = std::mem::take(&mut self.element_states);
         element_states.reserve(std::cmp::min(elements.len(), self.planes.overlay.len()));
         let mut render_element_states = RenderElementStates {
-            states: HashMap::with_capacity(elements.len()),
+            states: IdMap::with_capacity_and_hasher(elements.len(), Default::default()),
         };
 
         // So first we want to create a clean state, for that we have to reset all overlay and cursor planes
@@ -1849,6 +1853,7 @@ where
             Vec::with_capacity(elements.len());
 
         let mut element_opaque_regions_workhouse = std::mem::take(&mut self.element_opaque_regions_workhouse);
+        self.uncovered.reset([output_geometry]);
         for (index, element) in elements.iter().enumerate() {
             let element_id = element.id();
             let element_geometry = element.geometry(output_scale);
@@ -1862,14 +1867,9 @@ where
             };
 
             // Then test if the element is completely hidden behind opaque regions
-            element_opaque_regions_workhouse.clear();
-            element_opaque_regions_workhouse.push(element_output_geometry);
-            element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_opaque_regions_workhouse,
-                opaque_regions.iter().copied(),
-            );
-            let element_visible_area = element_opaque_regions_workhouse
-                .iter()
+            let element_visible_area = self
+                .uncovered
+                .within(element_output_geometry)
                 .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize);
 
             if element_visible_area == 0 {
@@ -1895,15 +1895,10 @@ where
             );
             let element_is_opaque = element_opaque_regions_workhouse.is_empty();
 
-            opaque_regions.extend(
-                element_opaque_regions
-                    .into_iter()
-                    .map(|mut region| {
-                        region.loc += element_loc;
-                        region
-                    })
-                    .filter_map(|geo| geo.intersection(output_geometry)),
-            );
+            for mut region in element_opaque_regions {
+                region.loc += element_loc;
+                self.uncovered.cover(region);
+            }
 
             // If the element is completely opaque and spans the whole output nothing below
             // will be visible. In this case we can short-cut the whole loop and just mark all
@@ -2067,8 +2062,6 @@ where
         }
         self.element_states = element_states;
         self.previous_element_states.clear();
-        opaque_regions.clear();
-        self.opaque_regions = opaque_regions;
 
         let previous_state = self
             .pending_frame
@@ -2884,7 +2877,7 @@ where
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
         element_is_opaque: bool,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &mut ElementStates<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
         primary_plane_elements: &[&'a E],
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
@@ -2988,7 +2981,7 @@ where
         element: &'a E,
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &mut ElementStates<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
         output_transform: Transform,
@@ -3525,7 +3518,7 @@ where
         element: &E,
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
-        element_states: &'a mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &'a mut ElementStates<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
         frame_state: &mut CompositorFrameState<A, F>,
         output_transform: Transform,
         output_geometry: Rectangle<i32, Physical>,
@@ -3779,7 +3772,7 @@ where
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
         element_is_opaque: bool,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &mut ElementStates<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
         primary_plane_elements: &[&'a E],
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,

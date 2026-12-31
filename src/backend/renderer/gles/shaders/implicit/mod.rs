@@ -10,13 +10,12 @@ pub(in super::super) const FRAGMENT_SHADER_SOLID: &str = include_str!("./solid.f
 #[derive(Debug)]
 pub(in super::super) struct GlesTexProgramInternal {
     pub(in super::super) program: ffi::types::GLuint,
-    pub(in super::super) uniform_tex: ffi::types::GLint,
     pub(in super::super) uniform_tex_matrix: ffi::types::GLint,
     pub(in super::super) uniform_matrix: ffi::types::GLint,
     pub(in super::super) uniform_alpha: ffi::types::GLint,
     pub(in super::super) attrib_vert: ffi::types::GLint,
     pub(in super::super) attrib_vert_position: ffi::types::GLint,
-    pub(in super::super) additional_uniforms: HashMap<String, UniformDesc>,
+    pub(in super::super) additional_uniforms: UniformDescs,
 }
 
 #[derive(Debug)]
@@ -110,7 +109,7 @@ pub(in super::super) struct GlesPixelProgramInternal {
     pub(in super::super) uniform_alpha: ffi::types::GLint,
     pub(in super::super) attrib_vert: ffi::types::GLint,
     pub(in super::super) attrib_position: ffi::types::GLint,
-    pub(in super::super) additional_uniforms: HashMap<String, UniformDesc>,
+    pub(in super::super) additional_uniforms: UniformDescs,
 }
 
 impl Drop for GlesPixelProgramInner {

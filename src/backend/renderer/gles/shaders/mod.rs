@@ -144,7 +144,6 @@ pub(super) unsafe fn texture_program(
 
         let vert = c"vert";
         let vert_position = c"vert_position";
-        let tex = c"tex";
         let matrix = c"matrix";
         let tex_matrix = c"tex_matrix";
         let alpha = c"alpha";
@@ -153,7 +152,6 @@ pub(super) unsafe fn texture_program(
         Ok(GlesTexProgramVariant {
             normal: GlesTexProgramInternal {
                 program,
-                uniform_tex: gl.GetUniformLocation(program, tex.as_ptr() as *const ffi::types::GLchar),
                 uniform_matrix: gl.GetUniformLocation(program, matrix.as_ptr() as *const ffi::types::GLchar),
                 uniform_tex_matrix: gl
                     .GetUniformLocation(program, tex_matrix.as_ptr() as *const ffi::types::GLchar),
@@ -179,7 +177,6 @@ pub(super) unsafe fn texture_program(
             },
             debug: GlesTexProgramInternal {
                 program: debug_program,
-                uniform_tex: gl.GetUniformLocation(debug_program, tex.as_ptr() as *const ffi::types::GLchar),
                 uniform_matrix: gl
                     .GetUniformLocation(debug_program, matrix.as_ptr() as *const ffi::types::GLchar),
                 uniform_tex_matrix: gl

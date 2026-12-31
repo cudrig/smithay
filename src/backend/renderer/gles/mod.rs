@@ -15,7 +15,7 @@ use std::{
     ptr,
     rc::Rc,
     sync::{
-        Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError,
+        Arc, Mutex, OnceLock, RwLock, RwLockWriteGuard, TryLockError,
         atomic::{AtomicBool, AtomicPtr, Ordering},
         mpsc::{self, Sender},
     },
@@ -59,7 +59,7 @@ use crate::{
             ffi::egl::{self as ffi_egl, types::EGLImage},
         },
     },
-    utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform},
+    utils::{Buffer as BufferCoord, IdMap, Physical, Rectangle, Size, Transform, Uncovered},
 };
 
 #[cfg(all(feature = "wayland_frontend", feature = "use_system_lib"))]
@@ -177,7 +177,8 @@ enum GlesTargetInternal<'a> {
         texture: GlesTexture,
         sync_lock: RwLockWriteGuard<'a, TextureSync>,
         fbo: ffi::types::GLuint,
-        destruction_callback_sender: Sender<CleanupResource>,
+        /// Where to send the framebuffer to be destroyed, if it is not kept with the texture.
+        destruction_callback_sender: Option<Sender<CleanupResource>>,
     },
     Renderbuffer {
         buf: &'a mut GlesRenderbuffer,
@@ -266,7 +267,7 @@ impl Drop for GlesTargetInternal<'_> {
         match self {
             GlesTargetInternal::Texture {
                 fbo,
-                destruction_callback_sender,
+                destruction_callback_sender: Some(destruction_callback_sender),
                 ..
             } => {
                 let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
@@ -411,6 +412,7 @@ pub struct GlesRenderer {
     vertices: Vec<f32>,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
     opaque_damage: Vec<Rectangle<i32, Physical>>,
+    uncovered: Uncovered,
 
     // markers
     _not_send: PhantomData<*mut ()>,
@@ -751,6 +753,7 @@ impl GlesRenderer {
             vertices: Vec::with_capacity(6 * 16),
             non_opaque_damage: Vec::with_capacity(16),
             opaque_damage: Vec::with_capacity(16),
+            uncovered: Uncovered::default(),
 
             debug_flags: DebugFlags::empty(),
             _not_send: PhantomData,
@@ -768,58 +771,89 @@ impl GlesRenderer {
             self.egl.make_current()?;
         }
 
-        let bind = || {
-            let mut sync_lock = texture.0.sync.write().unwrap();
-            let mut fbo = 0;
-            unsafe {
-                sync_lock.wait_for_all(&self.gl);
-                self.gl.GenFramebuffers(1, &mut fbo as *mut _);
-                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
+        let mut sync_lock = texture.0.sync.write().unwrap();
+        sync_lock.wait_for_all(&self.gl);
+        let (fbo, kept) = match self.framebuffer_of(texture) {
+            Ok(framebuffer) => framebuffer,
+            Err(err) => {
+                if let Err(err) = self.unbind() {
+                    self.span.in_scope(|| warn!(?err, "Failed to unbind on err"));
+                }
+                return Err(err);
+            }
+        };
+        Ok(GlesTarget(GlesTargetInternal::Texture {
+            texture: texture.clone(),
+            sync_lock,
+            destruction_callback_sender: (!kept).then(|| self.gles_cleanup().sender.clone()),
+            fbo,
+        }))
+    }
 
-                // glFramebufferTexture2D only accepts FRAMEBUFFER on GLES 2.0,
-                // READ_FRAMEBUFFER and DRAW_FRAMEBUFFER need GLES 3.0 and higher.
-                // FRAMEBUFFER equals DRAW_FRAMEBUFFER on GLES 3.0, so the extra
-                // READ attach below keeps the blit read path covered.
+    /// The framebuffer that paints in `texture`, for custom GL. It lives as long as the texture and nothing else
+    /// may be attached to it.
+    ///
+    /// Fails with a shared context: framebuffers are not shared, unlike textures, so it is not kept.
+    pub fn texture_framebuffer(&mut self, texture: &GlesTexture) -> Result<ffi::types::GLuint, GlesError> {
+        unsafe {
+            self.egl.make_current()?;
+        }
+        let (fbo, kept) = self.framebuffer_of(texture)?;
+        if !kept {
+            unsafe { self.gl.DeleteFramebuffers(1, &fbo) };
+            return Err(GlesError::FramebufferBindingError);
+        }
+        Ok(fbo)
+    }
+
+    /// The framebuffer of `texture`, with the context current, and whether the texture keeps it: creating one, and
+    /// the driver checking it, costs more than many of the drawings done to it.
+    fn framebuffer_of(&self, texture: &GlesTexture) -> Result<(ffi::types::GLuint, bool), GlesError> {
+        let context = self.egl.user_data().get::<ContextId<GlesTexture>>();
+        let context = context.filter(|_| !self.egl.is_shared());
+        if let Some((of, fbo)) = texture.0.fbo.get()
+            && context == Some(of)
+        {
+            return Ok((*fbo, true));
+        }
+
+        let mut fbo = 0;
+        unsafe {
+            self.gl.GenFramebuffers(1, &mut fbo as *mut _);
+            self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
+
+            // glFramebufferTexture2D only accepts FRAMEBUFFER on GLES 2.0,
+            // READ_FRAMEBUFFER and DRAW_FRAMEBUFFER need GLES 3.0 and higher.
+            // FRAMEBUFFER equals DRAW_FRAMEBUFFER on GLES 3.0, so the extra
+            // READ attach below keeps the blit read path covered.
+            self.gl.FramebufferTexture2D(
+                ffi::FRAMEBUFFER,
+                ffi::COLOR_ATTACHMENT0,
+                ffi::TEXTURE_2D,
+                texture.0.texture,
+                0,
+            );
+
+            if self.gl_version >= version::GLES_3_0 {
                 self.gl.FramebufferTexture2D(
-                    ffi::FRAMEBUFFER,
+                    ffi::READ_FRAMEBUFFER,
                     ffi::COLOR_ATTACHMENT0,
                     ffi::TEXTURE_2D,
                     texture.0.texture,
                     0,
                 );
-
-                if self.gl_version >= version::GLES_3_0 {
-                    self.gl.FramebufferTexture2D(
-                        ffi::READ_FRAMEBUFFER,
-                        ffi::COLOR_ATTACHMENT0,
-                        ffi::TEXTURE_2D,
-                        texture.0.texture,
-                        0,
-                    );
-                }
-
-                let status = self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
-                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
-
-                if status != ffi::FRAMEBUFFER_COMPLETE {
-                    self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
-                    return Err(GlesError::FramebufferBindingError);
-                }
             }
 
-            Ok(GlesTarget(GlesTargetInternal::Texture {
-                texture: texture.clone(),
-                sync_lock,
-                destruction_callback_sender: self.gles_cleanup().sender.clone(),
-                fbo,
-            }))
-        };
+            let status = self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
+            self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
 
-        bind().inspect_err(|_| {
-            if let Err(err) = self.unbind() {
-                self.span.in_scope(|| warn!(?err, "Failed to unbind on err"));
+            if status != ffi::FRAMEBUFFER_COMPLETE {
+                self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
+                return Err(GlesError::FramebufferBindingError);
             }
-        })
+        }
+        let kept = context.is_some_and(|context| texture.0.fbo.set((context.clone(), fbo)).is_ok());
+        Ok((fbo, kept))
     }
 
     #[profiling::function]
@@ -882,12 +916,12 @@ impl ImportMemWl for GlesRenderer {
 
         // why not store a `GlesTexture`? because the user might do so.
         // this is guaranteed a non-public internal type, so we are good.
-        type CacheMap = HashMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
+        type CacheMap = IdMap<ContextId<GlesTexture>, Arc<GlesTextureInternal>>;
 
         let mut surface_lock = surface.as_ref().map(|surface_data| {
             surface_data
                 .data_map
-                .get_or_insert_threadsafe(|| Arc::new(Mutex::new(CacheMap::new())))
+                .get_or_insert_threadsafe(|| Arc::new(Mutex::new(CacheMap::default())))
                 .lock()
                 .unwrap()
         });
@@ -953,6 +987,7 @@ impl ImportMemWl for GlesRenderer {
                             is_external: false,
                             y_inverted: false,
                             size: (width, height).into(),
+                            fbo: OnceLock::new(),
                             egl_images: None,
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
                         });
@@ -1123,6 +1158,7 @@ impl ImportMem for GlesRenderer {
                 is_external: false,
                 y_inverted: flipped,
                 size,
+                fbo: OnceLock::new(),
                 egl_images: None,
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
             }
@@ -1268,6 +1304,7 @@ impl ImportEgl for GlesRenderer {
             is_external: egl.format == EGLFormat::External,
             y_inverted: egl.y_inverted,
             size: egl.size,
+            fbo: OnceLock::new(),
             egl_images: Some(egl.into_images()),
             destruction_callback_sender: self.gles_cleanup().sender.clone(),
         }));
@@ -1318,6 +1355,7 @@ impl ImportDma for GlesRenderer {
                 is_external,
                 y_inverted: buffer.y_inverted(),
                 size: buffer.size(),
+                fbo: OnceLock::new(),
                 egl_images: Some(vec![image]),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
             }));
@@ -2552,11 +2590,40 @@ impl Frame for GlesFrame<'_, '_> {
 impl GlesFrame<'_, '_> {
     #[profiling::function]
     fn finish_internal(&mut self) -> Result<SyncPoint, GlesError> {
-        let _guard = self.span.enter();
-
         if self.finished.swap(true, Ordering::SeqCst) {
             return Ok(SyncPoint::signaled());
         }
+        self.finish_drawing()?;
+
+        // if we support egl fences we should use it
+        if let Some(sync_point) = self.renderer.export_sync_point() {
+            // Sync after glFlush in export_sync_point() and right before returning.
+            self.renderer.profiler.sync_gpu(&self.renderer.gl);
+            return Ok(sync_point);
+        }
+
+        self.renderer.profiler.sync_gpu(&self.renderer.gl);
+
+        // as a last option we force finish, this is unlikely to happen
+        unsafe {
+            self.renderer.gl.Finish();
+        }
+        Ok(SyncPoint::signaled())
+    }
+
+    /// Finish the frame without a fence to wait for it.
+    ///
+    /// For something drawn in a texture that only this renderer uses: what it draws next comes after it
+    /// anyway, and creating the fence and sending everything to the GPU to have it signaled is not free.
+    pub fn finish_unsynced(mut self) -> Result<(), GlesError> {
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.finish_drawing()
+    }
+
+    fn finish_drawing(&mut self) -> Result<(), GlesError> {
+        let _guard = self.span.enter();
 
         let finish_gpu_span = self
             .renderer
@@ -2587,21 +2654,7 @@ impl GlesFrame<'_, '_> {
         if let Some(span) = self.gpu_span.take() {
             self.renderer.profiler.exit(&self.renderer.gl, span);
         }
-
-        // if we support egl fences we should use it
-        if let Some(sync_point) = self.renderer.export_sync_point() {
-            // Sync after glFlush in export_sync_point() and right before returning.
-            self.renderer.profiler.sync_gpu(&self.renderer.gl);
-            return Ok(sync_point);
-        }
-
-        self.renderer.profiler.sync_gpu(&self.renderer.gl);
-
-        // as a last option we force finish, this is unlikely to happen
-        unsafe {
-            self.renderer.gl.Finish();
-        }
-        Ok(SyncPoint::signaled())
+        Ok(())
     }
 
     /// Overrides the default texture shader used, if none is specified.
@@ -2712,26 +2765,27 @@ impl GlesFrame<'_, '_> {
                 std::ptr::null(),
             );
 
-            gl.EnableVertexAttribArray(self.renderer.solid_program.attrib_position as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-
-            gl.VertexAttribPointer(
-                self.renderer.solid_program.attrib_position as u32,
-                4,
-                ffi::FLOAT,
-                ffi::FALSE,
-                0,
-                self.renderer.vertices.as_ptr() as *const _,
-            );
-
             let damage_len = damage.len() as i32;
             if self.renderer.capabilities.contains(&Capability::Instancing) {
                 gl.VertexAttribDivisor(self.renderer.solid_program.attrib_vert as u32, 0);
-
-                gl.VertexAttribDivisor(self.renderer.solid_program.attrib_position as u32, 1);
-
-                gl.DrawArraysInstanced(ffi::TRIANGLE_STRIP, 0, 4, damage_len);
+                draw_rects(
+                    gl,
+                    self.renderer.solid_program.attrib_position as u32,
+                    &self.renderer.vertices,
+                );
             } else {
+                gl.EnableVertexAttribArray(self.renderer.solid_program.attrib_position as u32);
+                gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
+
+                gl.VertexAttribPointer(
+                    self.renderer.solid_program.attrib_position as u32,
+                    4,
+                    ffi::FLOAT,
+                    ffi::FALSE,
+                    0,
+                    self.renderer.vertices.as_ptr() as *const _,
+                );
+
                 // When we have more than 10 rectangles, draw them in batches of 10.
                 for i in 0..(damage_len - 1) / 10 {
                     gl.DrawArrays(ffi::TRIANGLES, 0, 60);
@@ -2797,35 +2851,6 @@ impl GlesFrame<'_, '_> {
             tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]) * tex_mat;
         }
 
-        let render_texture = |renderer: &mut Self, damage: &[Rectangle<i32, Physical>]| {
-            let instances = damage.iter().flat_map(|rect| {
-                let dest_size = dest.size;
-
-                let rect_constrained_loc = rect.loc.constrain(Rectangle::from_size(dest_size));
-                let rect_clamped_size = rect
-                    .size
-                    .clamp((0, 0), (dest_size.to_point() - rect_constrained_loc).to_size());
-
-                let rect = Rectangle::new(rect_constrained_loc, rect_clamped_size);
-                [
-                    rect.loc.x as f32,
-                    rect.loc.y as f32,
-                    rect.size.w as f32,
-                    rect.size.h as f32,
-                ]
-            });
-
-            renderer.render_texture(
-                texture,
-                tex_mat,
-                mat,
-                Some(instances),
-                alpha,
-                program,
-                additional_uniforms,
-            )
-        };
-
         // We split the damage in opaque and non opaque regions, for opaque regions we can
         // disable blending. Most likely we did not clear regions marked as opaque, which can
         // result in read-back when not disabling blending. This can be problematic on tile based
@@ -2846,48 +2871,42 @@ impl GlesFrame<'_, '_> {
         } else if alpha != 1f32 || opaque_regions.is_empty() {
             non_opaque_damage.extend_from_slice(damage);
         } else {
-            non_opaque_damage.extend_from_slice(damage);
-            opaque_damage.extend_from_slice(damage);
-
-            non_opaque_damage =
-                Rectangle::subtract_rects_many_in_place(non_opaque_damage, opaque_regions.iter().copied());
-            opaque_damage =
-                Rectangle::subtract_rects_many_in_place(opaque_damage, non_opaque_damage.iter().copied());
+            // The few pixels of an opaque region that is almost another one are blended like the rest,
+            // it is the same and there are less pieces to draw.
+            let uncovered = &mut self.renderer.uncovered;
+            uncovered.reset(damage.iter().copied());
+            for region in Uncovered::worth_covering(opaque_regions.iter().copied()) {
+                opaque_damage.extend(uncovered.within(region));
+                uncovered.cover(region);
+            }
+            non_opaque_damage.extend_from_slice(uncovered.rects());
         }
 
         tracing::trace!(non_opaque_damage = ?non_opaque_damage, opaque_damage = ?opaque_damage, "drawing texture");
 
-        let non_opaque_render_res = if !non_opaque_damage.is_empty() {
-            render_texture(self, &non_opaque_damage)
-        } else {
-            Ok(())
-        };
-
-        let opaque_render_res = if !opaque_damage.is_empty() {
-            unsafe {
-                self.renderer.gl.Disable(ffi::BLEND);
-            }
-
-            let res = render_texture(self, &opaque_damage);
-
-            unsafe {
-                self.renderer.gl.Enable(ffi::BLEND);
-                self.renderer.gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
-            }
-
-            res
-        } else {
-            Ok(())
-        };
+        let vertices = &mut self.renderer.vertices;
+        vertices.clear();
+        for rect in non_opaque_damage.iter().chain(&opaque_damage) {
+            // Kept inside of the element.
+            let loc = rect.loc.constrain(Rectangle::from_size(dest.size));
+            let size = rect.size.clamp((0, 0), (dest.size.to_point() - loc).to_size());
+            vertices.extend_from_slice(&[loc.x as f32, loc.y as f32, size.w as f32, size.h as f32]);
+        }
+        let res = self.draw_texture(
+            texture,
+            tex_mat,
+            mat,
+            non_opaque_damage.len(),
+            alpha,
+            program,
+            additional_uniforms,
+        );
 
         // Return the damage(s) to be able to re-use the allocation(s)
         std::mem::swap(&mut self.renderer.non_opaque_damage, &mut non_opaque_damage);
         std::mem::swap(&mut self.renderer.opaque_damage, &mut opaque_damage);
 
-        non_opaque_render_res?;
-        opaque_render_res?;
-
-        Ok(())
+        res
     }
 
     /// Render a texture to the current target using given projection matrix and alpha.
@@ -2911,46 +2930,56 @@ impl GlesFrame<'_, '_> {
         &mut self,
         tex: &GlesTexture,
         tex_matrix: Mat3,
-        mut matrix: Mat3,
+        matrix: Mat3,
         instances: Option<impl IntoIterator<Item = ffi::types::GLfloat>>,
         alpha: f32,
         program: Option<&GlesTexProgram>,
         additional_uniforms: &[Uniform<'_>],
     ) -> Result<(), GlesError> {
-        // prepare the vertices
-        self.renderer.vertices.clear();
-        let damage_len = if let Some(instances) = instances {
-            if self.renderer.capabilities.contains(&Capability::Instancing) {
-                self.renderer.vertices.extend(instances);
-                self.renderer.vertices.len() / 4
-            } else {
-                let mut damage = 0;
-                let mut instances = instances.into_iter();
-                while let Some(first) = instances.next() {
-                    damage += 1;
-                    let vertices = [
-                        first,
-                        instances.next().unwrap(),
-                        instances.next().unwrap(),
-                        instances.next().unwrap(),
-                    ];
-                    // Add the 4 f32s per damage rectangle for each of the 6 vertices.
-                    for _ in 0..6 {
-                        self.renderer.vertices.extend_from_slice(&vertices);
-                    }
-                }
-                damage
-            }
-        } else if self.renderer.capabilities.contains(&Capability::Instancing) {
-            self.renderer.vertices.extend_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-            1
-        } else {
+        let vertices = &mut self.renderer.vertices;
+        vertices.clear();
+        match instances {
+            Some(instances) => vertices.extend(instances),
+            None => vertices.extend_from_slice(&[0.0, 0.0, 1.0, 1.0]),
+        }
+        let blended = vertices.len() / 4;
+        self.draw_texture(
+            tex,
+            tex_matrix,
+            matrix,
+            blended,
+            alpha,
+            program,
+            additional_uniforms,
+        )
+    }
+
+    /// Render the parts of a texture that are in the vertices of the renderer (4 floats for each: position and
+    /// size): the first `blended` with what there is, and then the rest without blending. What both share is
+    /// only set once.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_texture(
+        &mut self,
+        tex: &GlesTexture,
+        tex_matrix: Mat3,
+        mut matrix: Mat3,
+        blended: usize,
+        alpha: f32,
+        program: Option<&GlesTexProgram>,
+        additional_uniforms: &[Uniform<'_>],
+    ) -> Result<(), GlesError> {
+        let vertices = &mut self.renderer.vertices;
+        let opaque = vertices.len() / 4 - blended;
+        let instancing = self.renderer.capabilities.contains(&Capability::Instancing);
+        if !instancing {
             // Add the 4 f32s per damage rectangle for each of the 6 vertices.
-            for _ in 0..6 {
-                self.renderer.vertices.extend_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-            }
-            1
-        };
+            *vertices = vertices
+                .chunks_exact(4)
+                .flat_map(|rect| std::iter::repeat_n(rect, 6))
+                .flatten()
+                .copied()
+                .collect();
+        }
 
         if self.renderer.vertices.is_empty() {
             return Ok(());
@@ -3007,7 +3036,6 @@ impl GlesFrame<'_, '_> {
             );
             gl.UseProgram(program.program);
 
-            gl.Uniform1i(program.uniform_tex, 0);
             gl.UniformMatrix3fv(program.uniform_matrix, 1, ffi::FALSE, matrix.as_ref().as_ptr());
             gl.UniformMatrix3fv(
                 program.uniform_tex_matrix,
@@ -3026,13 +3054,7 @@ impl GlesFrame<'_, '_> {
                 gl.Uniform1f(program_variant.uniform_tint, tint);
             }
 
-            for uniform in additional_uniforms {
-                let desc = program
-                    .additional_uniforms
-                    .get(&*uniform.name)
-                    .ok_or_else(|| GlesError::UnknownUniform(uniform.name.clone().into_owned()))?;
-                uniform.value.set(gl, desc)?;
-            }
+            program.additional_uniforms.set(gl, additional_uniforms)?;
 
             gl.EnableVertexAttribArray(program.attrib_vert as u32);
             gl.BindBuffer(ffi::ARRAY_BUFFER, self.renderer.vbos[0]);
@@ -3046,51 +3068,42 @@ impl GlesFrame<'_, '_> {
             );
 
             // vert_position
-            gl.EnableVertexAttribArray(program.attrib_vert_position as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-
-            gl.VertexAttribPointer(
-                program.attrib_vert_position as u32,
-                4,
-                ffi::FLOAT,
-                ffi::FALSE,
-                0,
-                self.renderer.vertices.as_ptr() as *const _,
-            );
-
-            if self.renderer.capabilities.contains(&Capability::Instancing) {
-                let _scope = self
-                    .renderer
-                    .profiler
-                    .scope(gpu_span_location!("draw instanced"), gl);
+            if instancing {
                 gl.VertexAttribDivisor(program.attrib_vert as u32, 0);
-                gl.VertexAttribDivisor(program.attrib_vert_position as u32, 1);
+            }
+            let vertices = &self.renderer.vertices;
+            let draw = |first: usize, len: usize| {
+                if instancing {
+                    draw_rects(
+                        gl,
+                        program.attrib_vert_position as u32,
+                        &vertices[first * 4..(first + len) * 4],
+                    );
+                    return;
+                }
 
-                gl.DrawArraysInstanced(ffi::TRIANGLE_STRIP, 0, 4, damage_len as i32);
-            } else {
-                let _scope = self
-                    .renderer
-                    .profiler
-                    .scope(gpu_span_location!("draw batched"), gl);
-
-                // When we have more than 10 rectangles, draw them in batches of 10.
-                for i in 0..(damage_len - 1) / 10 {
-                    gl.DrawArrays(ffi::TRIANGLES, 0, 60);
-
-                    // Set damage pointer to the next 10 rectangles.
+                gl.EnableVertexAttribArray(program.attrib_vert_position as u32);
+                gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
+                // The static buffer has the vertices of 10 rectangles, draw them in batches of 10.
+                for batch in (first..first + len).step_by(10) {
                     gl.VertexAttribPointer(
-                        self.renderer.solid_program.attrib_position as u32,
+                        program.attrib_vert_position as u32,
                         4,
                         ffi::FLOAT,
                         ffi::FALSE,
                         0,
-                        self.renderer.vertices.as_ptr().add((i + 1) * 60 * 4) as *const _,
+                        vertices[batch * 6 * 4..].as_ptr() as *const _,
                     );
+                    gl.DrawArrays(ffi::TRIANGLES, 0, 6 * (first + len - batch).min(10) as i32);
                 }
-
-                // Draw the up to 10 remaining rectangles.
-                let count = ((damage_len - 1) % 10 + 1) * 6;
-                gl.DrawArrays(ffi::TRIANGLES, 0, count as i32);
+            };
+            if blended > 0 {
+                draw(0, blended);
+            }
+            if opaque > 0 {
+                gl.Disable(ffi::BLEND);
+                draw(blended, opaque);
+                gl.Enable(ffi::BLEND);
             }
 
             gl.BindTexture(target, 0);
@@ -3212,13 +3225,7 @@ impl GlesFrame<'_, '_> {
                 gl.Uniform1f(pixel_shader.0.uniform_tint, tint);
             }
 
-            for uniform in additional_uniforms {
-                let desc = program
-                    .additional_uniforms
-                    .get(&*uniform.name)
-                    .ok_or_else(|| GlesError::UnknownUniform(uniform.name.clone().into_owned()))?;
-                uniform.value.set(gl, desc)?;
-            }
+            program.additional_uniforms.set(gl, additional_uniforms)?;
 
             gl.EnableVertexAttribArray(program.attrib_vert as u32);
             gl.BindBuffer(ffi::ARRAY_BUFFER, self.renderer.vbos[0]);
@@ -3232,25 +3239,23 @@ impl GlesFrame<'_, '_> {
             );
 
             // vert_position
-            gl.EnableVertexAttribArray(program.attrib_position as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-
-            gl.VertexAttribPointer(
-                program.attrib_position as u32,
-                4,
-                ffi::FLOAT,
-                ffi::FALSE,
-                0,
-                self.renderer.vertices.as_ptr() as *const _,
-            );
-
             let damage_len = damage.len() as i32;
             if self.renderer.capabilities.contains(&Capability::Instancing) {
                 gl.VertexAttribDivisor(program.attrib_vert as u32, 0);
-                gl.VertexAttribDivisor(program.attrib_position as u32, 1);
-
-                gl.DrawArraysInstanced(ffi::TRIANGLE_STRIP, 0, 4, damage_len);
+                draw_rects(gl, program.attrib_position as u32, &self.renderer.vertices);
             } else {
+                gl.EnableVertexAttribArray(program.attrib_position as u32);
+                gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
+
+                gl.VertexAttribPointer(
+                    program.attrib_position as u32,
+                    4,
+                    ffi::FLOAT,
+                    ffi::FALSE,
+                    0,
+                    self.renderer.vertices.as_ptr() as *const _,
+                );
+
                 let count = damage_len * 6;
                 gl.DrawArrays(ffi::TRIANGLES, 0, count);
             }
@@ -3298,6 +3303,21 @@ impl Drop for GlesFrame<'_, '_> {
             Err(err) => {
                 warn!("Ignored error finishing GlesFrame on drop: {}", err);
             }
+        }
+    }
+}
+
+/// Draw the unit quad, already set up in its attribute, once for each rectangle in `rects` (4 floats: position
+/// and size), given as the constant value of the attribute `position`.
+///
+/// They were instances with the rectangles in client memory: the NVIDIA driver copies and sets that up on
+/// every draw, which took longer than all the rest of it.
+unsafe fn draw_rects(gl: &ffi::Gles2, position: ffi::types::GLuint, rects: &[f32]) {
+    unsafe {
+        gl.DisableVertexAttribArray(position);
+        for rect in rects.chunks_exact(4) {
+            gl.VertexAttrib4fv(position, rect.as_ptr());
+            gl.DrawArrays(ffi::TRIANGLE_STRIP, 0, 4);
         }
     }
 }

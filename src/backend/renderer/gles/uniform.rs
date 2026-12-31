@@ -49,6 +49,36 @@ pub enum UniformType {
     Matrix4x4,
 }
 
+/// The additional uniforms of a program, in the order they were declared.
+#[derive(Debug, Clone, Default)]
+pub(super) struct UniformDescs(Vec<(String, UniformDesc)>);
+
+impl FromIterator<(String, UniformDesc)> for UniformDescs {
+    fn from_iter<T: IntoIterator<Item = (String, UniformDesc)>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl UniformDescs {
+    /// Set `uniforms` in the program in use.
+    ///
+    /// They are looked up for every element drawn, so the place where each one is expected is tried first:
+    /// they usually come in the order they were declared.
+    pub(super) unsafe fn set(&self, gl: &super::ffi::Gles2, uniforms: &[Uniform<'_>]) -> Result<(), GlesError> {
+        for (index, uniform) in uniforms.iter().enumerate() {
+            let named = |(name, _): &&(String, UniformDesc)| *name == *uniform.name;
+            let (_, desc) = self
+                .0
+                .get(index)
+                .filter(named)
+                .or_else(|| self.0.iter().find(named))
+                .ok_or_else(|| GlesError::UnknownUniform(uniform.name.clone().into_owned()))?;
+            unsafe { uniform.value.set(gl, desc)? };
+        }
+        Ok(())
+    }
+}
+
 /// GL location and type of a uniform shader variable
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct UniformDesc {

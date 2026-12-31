@@ -5,7 +5,9 @@ use crate::{
         ContextId, ErasedContextId, ImportAll, Renderer, Texture, buffer_dimensions, buffer_has_alpha,
         element::RenderElement,
     },
-    utils::{Buffer as BufferCoord, Coordinate, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{
+        Buffer as BufferCoord, Coordinate, IdMap, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
+    },
     wayland::{
         compositor::{
             self, BufferAssignment, Damage, RectangleKind, SUBSURFACE_ROLE, SubsurfaceCachedState,
@@ -18,7 +20,7 @@ use crate::{
 
 use std::{
     any::Any,
-    collections::{HashMap, hash_map::Entry},
+    collections::hash_map::Entry,
     sync::{Arc, Mutex},
 };
 
@@ -44,8 +46,8 @@ pub struct RendererSurfaceState {
     pub(crate) buffer_has_alpha: Option<bool>,
     pub(crate) buffer: Option<Buffer>,
     pub(crate) damage: DamageBag<i32, BufferCoord>,
-    pub(crate) renderer_seen: HashMap<ErasedContextId, CommitCounter>,
-    pub(crate) textures: HashMap<ErasedContextId, Box<dyn Any>>,
+    pub(crate) renderer_seen: IdMap<ErasedContextId, CommitCounter>,
+    pub(crate) textures: IdMap<ErasedContextId, Box<dyn Any>>,
     pub(crate) surface_view: Option<SurfaceView>,
     pub(crate) opaque_regions: Vec<Rectangle<i32, Logical>>,
 }
@@ -501,6 +503,11 @@ where
         let context_id = renderer.context_id().erased();
         let mut data_ref = data.lock().unwrap();
         let data = &mut *data_ref;
+
+        // Every surface that is seen gets here in every frame, and almost all of them did not change.
+        if data.textures.contains_key(&context_id) {
+            return Ok(());
+        }
 
         let last_commit = data.renderer_seen.get(&context_id);
         let buffer_damage = data.damage_since(last_commit.copied());

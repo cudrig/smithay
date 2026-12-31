@@ -1,7 +1,7 @@
 use ffi::Gles2;
 
 use super::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A handle to a GLES texture
 ///
@@ -35,6 +35,7 @@ impl GlesTexture {
             is_external: false,
             y_inverted: false,
             size,
+            fbo: OnceLock::new(),
             egl_images: None,
             destruction_callback_sender: renderer.gles_cleanup().sender.clone(),
         }))
@@ -129,6 +130,8 @@ pub(super) struct GlesTextureInternal {
     pub(super) is_external: bool,
     pub(super) y_inverted: bool,
     pub(super) size: Size<i32, BufferCoord>,
+    /// The framebuffer that paints in it, once it has been needed, and its context.
+    pub(super) fbo: OnceLock<(ContextId<GlesTexture>, ffi::types::GLuint)>,
     pub(super) egl_images: Option<Vec<EGLImage>>,
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
 }
@@ -137,6 +140,12 @@ unsafe impl Sync for GlesTextureInternal {}
 
 impl Drop for GlesTextureInternal {
     fn drop(&mut self) {
+        // Before the texture: while a framebuffer has it, it is not released.
+        if let Some((_, fbo)) = self.fbo.take() {
+            let _ = self
+                .destruction_callback_sender
+                .send(CleanupResource::FramebufferObject(fbo));
+        }
         let _ = self
             .destruction_callback_sender
             .send(CleanupResource::Texture(self.texture));

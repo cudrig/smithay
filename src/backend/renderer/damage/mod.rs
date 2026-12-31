@@ -94,7 +94,8 @@
 //! ```
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
+    hash::BuildHasherDefault,
     ops::Range,
     sync::Once,
 };
@@ -106,7 +107,10 @@ use tracing::{info_span, instrument, trace, warn};
 use crate::{
     backend::renderer::{Frame, element::RenderElementPresentationState},
     output::{Output, OutputModeSource, OutputNoMode},
-    utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
+    utils::{
+        Buffer as BufferCoords, IdHasher, IdMap, Physical, Rectangle, Scale, Size, Transform, Uncovered,
+        user_data::UserDataMap,
+    },
 };
 
 use super::{
@@ -198,8 +202,8 @@ impl ElementState {
 struct RendererState {
     transform: Option<Transform>,
     size: Option<Size<i32, Physical>>,
-    elements: IndexMap<Id, ElementState>,
-    effects_cache: HashMap<Id, UserDataMap>,
+    elements: IndexMap<Id, ElementState, BuildHasherDefault<IdHasher>>,
+    effects_cache: IdMap<Id, UserDataMap>,
     old_damage: VecDeque<Vec<Rectangle<i32, Physical>>>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     clear_color: Option<Color32F>,
@@ -221,7 +225,9 @@ pub struct OutputDamageTracker {
     // rank of each instance of the last state, by its z-index
     last_ranks: Vec<usize>,
     element_opaque_regions: Vec<Rectangle<i32, Physical>>,
-    element_visible_area_workhouse: Vec<Rectangle<i32, Physical>>,
+    // where to find the damage of each element to render in `element_damage`
+    element_damage_ranges: Vec<Range<usize>>,
+    uncovered: Uncovered,
     span: tracing::Span,
 }
 
@@ -289,7 +295,8 @@ impl OutputDamageTracker {
             element_last_index: Default::default(),
             last_ranks: Default::default(),
             element_opaque_regions: Default::default(),
-            element_visible_area_workhouse: Default::default(),
+            element_damage_ranges: Default::default(),
+            uncovered: Default::default(),
             span: info_span!("renderer_damage"),
         }
     }
@@ -311,7 +318,8 @@ impl OutputDamageTracker {
             element_last_index: Default::default(),
             last_ranks: Default::default(),
             element_opaque_regions: Default::default(),
-            element_visible_area_workhouse: Default::default(),
+            element_damage_ranges: Default::default(),
+            uncovered: Default::default(),
             last_state: Default::default(),
             span: info_span!("renderer_damage", output = output.name()),
         }
@@ -335,7 +343,8 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_last_index: Default::default(),
             last_ranks: Default::default(),
-            element_visible_area_workhouse: Default::default(),
+            element_damage_ranges: Default::default(),
+            uncovered: Default::default(),
             last_state: Default::default(),
         }
     }
@@ -520,33 +529,28 @@ impl OutputDamageTracker {
         self.element_last_index.clear();
 
         let mut element_render_states = RenderElementStates {
-            states: HashMap::with_capacity(elements.len()),
+            states: IdMap::with_capacity_and_hasher(elements.len(), Default::default()),
         };
 
         // we have to take the element damage to be able to move it around
         let mut element_damage = std::mem::take(&mut self.element_damage);
 
-        let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
+        self.uncovered.reset([output_geo]);
         for element in elements.iter() {
             let element_id = element.id();
-            let element_loc = element.geometry(output_scale).loc;
+            let element_geometry = element.geometry(output_scale);
+            let element_loc = element_geometry.loc;
 
             // First test if the element overlaps with the output
             // if not we can skip it
-            let element_output_geometry = match element.geometry(output_scale).intersection(output_geo) {
-                Some(geo) => geo,
-                None => continue,
-            };
+            if !element_geometry.overlaps(output_geo) {
+                continue;
+            }
 
             // Then test if the element is completely hidden behind opaque regions
-            element_visible_area_workhouse.clear();
-            element_visible_area_workhouse.push(element_output_geometry);
-            element_visible_area_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_visible_area_workhouse,
-                self.opaque_regions.iter().copied(),
-            );
-            let element_visible_area = element_visible_area_workhouse
-                .iter()
+            let element_visible_area = self
+                .uncovered
+                .within(element_geometry)
                 .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize);
 
             // No need to draw a completely hidden element
@@ -580,6 +584,9 @@ impl OutputDamageTracker {
                 })
                 .filter_map(|geo| geo.intersection(output_geo));
             self.opaque_regions.extend(element_opaque_regions);
+            for region in &self.opaque_regions[element_opaque_regions_start_index..] {
+                self.uncovered.cover(*region);
+            }
             let element_opaque_regions_end_index = self.opaque_regions.len();
             self.opaque_regions_index
                 .push(element_opaque_regions_start_index..element_opaque_regions_end_index);
@@ -608,10 +615,6 @@ impl OutputDamageTracker {
                 );
             }
         }
-        std::mem::swap(
-            &mut self.element_visible_area_workhouse,
-            &mut element_visible_area_workhouse,
-        );
 
         self.rank_last_elements();
         // what is behind a framebuffer effect may be different even if nothing pushed damage after it
@@ -646,9 +649,9 @@ impl OutputDamageTracker {
 
         // damage regions no longer covered by opaque regions
         element_damage.clear();
-        element_damage.extend_from_slice(&self.last_state.opaque_regions);
-        element_damage =
-            Rectangle::subtract_rects_many_in_place(element_damage, self.opaque_regions.iter().copied());
+        for region in &self.last_state.opaque_regions {
+            element_damage.extend(self.uncovered.within(*region));
+        }
         if element_damage.iter().any(|rect| !rect.is_empty()) {
             force_effect_redraw = true;
         }
@@ -965,37 +968,34 @@ impl OutputDamageTracker {
 
         let render_res = (|| {
             // we have to take the element damage to be able to move it around
-            let mut element_damage = std::mem::take(&mut self.element_damage);
+            let mut all_damage = std::mem::take(&mut self.element_damage);
             let mut element_opaque_regions = std::mem::take(&mut self.element_opaque_regions);
             let mut frame = renderer.render(framebuffer, output_size, output_transform)?;
 
-            element_damage.clear();
-            element_damage.extend_from_slice(&self.damage);
-            element_damage =
-                Rectangle::subtract_rects_many_in_place(element_damage, self.opaque_regions.iter().copied());
+            // From front to back, what each element has to draw: the damage that the opaque regions
+            // in front of it do not cover.
+            all_damage.clear();
+            self.element_damage_ranges.clear();
+            self.uncovered.reset(self.damage.iter().copied());
+            for (element, opaque_regions) in render_elements.iter().zip(&self.opaque_regions_index) {
+                let start = all_damage.len();
+                if !self.uncovered.is_empty() {
+                    all_damage.extend(self.uncovered.within(element.geometry(output_scale)));
+                    self.uncovered
+                        .cover_with_element(self.opaque_regions[opaque_regions.clone()].iter().copied());
+                }
+                self.element_damage_ranges.push(start..all_damage.len());
+            }
 
-            trace!("clearing damage {:?}", element_damage);
-            frame.clear(clear_color, &element_damage)?;
+            trace!("clearing damage {:?}", self.uncovered.rects());
+            frame.clear(clear_color, self.uncovered.rects())?;
 
-            for (z_index, element) in render_elements.iter().rev().enumerate() {
+            for (z_index, element) in render_elements.iter().enumerate().rev() {
                 let element_id = element.id();
                 let element_geometry = element.geometry(output_scale);
 
-                element_damage.clear();
-                element_damage.extend(
-                    self.damage
-                        .iter()
-                        .filter_map(|d| d.intersection(element_geometry)),
-                );
-
-                let element_opaque_regions_range =
-                    self.opaque_regions_index.iter().rev().nth(z_index).unwrap();
-                element_damage = Rectangle::subtract_rects_many_in_place(
-                    element_damage,
-                    self.opaque_regions[..element_opaque_regions_range.start]
-                        .iter()
-                        .copied(),
-                );
+                let element_opaque_regions_range = &self.opaque_regions_index[z_index];
+                let element_damage = &mut all_damage[self.element_damage_ranges[z_index].clone()];
                 element_damage.iter_mut().for_each(|d| {
                     d.loc -= element_geometry.loc;
                 });
@@ -1041,14 +1041,14 @@ impl OutputDamageTracker {
                     &mut frame,
                     element_src,
                     element_geometry,
-                    &element_damage,
+                    element_damage,
                     &element_opaque_regions,
                     self.last_state.effects_cache.get(element_id),
                 )?;
             }
 
             // return the element damage so that we can re-use the allocation
-            std::mem::swap(&mut self.element_damage, &mut element_damage);
+            std::mem::swap(&mut self.element_damage, &mut all_damage);
             std::mem::swap(&mut self.element_opaque_regions, &mut element_opaque_regions);
             frame.finish()
         })();
