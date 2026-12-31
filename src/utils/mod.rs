@@ -1,6 +1,8 @@
 //! Various utilities functions and types
 
 mod geometry;
+mod hash;
+mod uncovered;
 pub mod signaling;
 
 #[cfg(feature = "x11rb_event_source")]
@@ -37,6 +39,9 @@ pub use clock::*;
 pub(crate) mod hook;
 #[cfg(feature = "wayland_frontend")]
 pub use hook::HookId;
+
+pub use hash::{IdHasher, IdMap};
+pub use uncovered::Uncovered;
 
 /// This resource is not managed by Smithay
 #[derive(Debug)]

@@ -1,7 +1,10 @@
 //! Various utilities used for user data implementations
 
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
 use std::thread::{self, ThreadId};
 
@@ -21,7 +24,9 @@ fn current_thread_id() -> ThreadId {
 /// handling access from a wrong thread
 #[derive(Debug)]
 pub struct UserData {
-    inner: OnceLock<UserDataInner>,
+    /// With the type of the value next to it: a [`UserDataMap`] is searched many times per surface and
+    /// frame, and asking each value for its type is a call through a pointer to somewhere else in memory.
+    inner: OnceLock<(TypeId, UserDataInner)>,
 }
 
 #[derive(Debug)]
@@ -55,7 +60,8 @@ impl UserData {
     /// does nothing is the UserData had already been set.
     pub fn set<T: Any + 'static, F: FnOnce() -> T>(&self, f: F) {
         self.inner.get_or_init(|| {
-            UserDataInner::NonThreadSafe(Box::new(ManuallyDrop::new(f())), current_thread_id())
+            let value = UserDataInner::NonThreadSafe(Box::new(ManuallyDrop::new(f())), current_thread_id());
+            (TypeId::of::<T>(), value)
         });
     }
 
@@ -65,7 +71,7 @@ impl UserData {
     /// does nothing is the UserData had already been set.
     pub fn set_threadsafe<T: Any + Send + Sync + 'static, F: FnOnce() -> T>(&self, f: F) {
         self.inner
-            .get_or_init(|| UserDataInner::ThreadSafe(Box::new(f())));
+            .get_or_init(|| (TypeId::of::<T>(), UserDataInner::ThreadSafe(Box::new(f()))));
     }
 
     /// Attempt to access the wrapped user data
@@ -76,9 +82,13 @@ impl UserData {
     /// - This `UserData` has been created using the non-threadsafe variant and access
     ///   is attempted from another thread than the one it was created on
     pub fn get<T: 'static>(&self) -> Option<&T> {
-        match self.inner.get() {
-            Some(UserDataInner::ThreadSafe(val)) => <dyn Any>::downcast_ref::<T>(&**val),
-            Some(&UserDataInner::NonThreadSafe(ref val, threadid)) => {
+        let (type_id, inner) = self.inner.get()?;
+        if *type_id != TypeId::of::<T>() {
+            return None;
+        }
+        match inner {
+            UserDataInner::ThreadSafe(val) => <dyn Any>::downcast_ref::<T>(&**val),
+            &UserDataInner::NonThreadSafe(ref val, threadid) => {
                 // only give access if we are on the right thread
                 if threadid == current_thread_id() {
                     <dyn Any>::downcast_ref::<T>(&***val)
@@ -86,7 +96,6 @@ impl UserData {
                     None
                 }
             }
-            None => None,
         }
     }
 }
@@ -94,7 +103,7 @@ impl UserData {
 impl Drop for UserData {
     fn drop(&mut self) {
         // only drop non-Send user data if we are on the right thread, leak it otherwise
-        if let Some(&mut UserDataInner::NonThreadSafe(ref mut val, threadid)) = self.inner.get_mut() {
+        if let Some(&mut (_, UserDataInner::NonThreadSafe(ref mut val, threadid))) = self.inner.get_mut() {
             if threadid == current_thread_id() {
                 unsafe {
                     ManuallyDrop::drop(&mut **val);
@@ -109,14 +118,32 @@ impl Drop for UserData {
 #[derive(Debug)]
 pub struct UserDataMap {
     list: AppendList<UserData>,
+    /// Where each value of the list is, by its type, with the next free slot for the ones that coincide: a
+    /// surface has some twenty values, and asking for one it does not have went through all of them.
+    ///
+    /// They are never taken out, so a type that is not found before a free slot is not there.
+    slots: [AtomicPtr<UserData>; SLOTS],
 }
+
+/// More than the types there are. With more, the rest are only in the list.
+const SLOTS: usize = 64;
 
 impl UserDataMap {
     /// Create a new map
     pub fn new() -> UserDataMap {
         UserDataMap {
             list: AppendList::new(),
+            slots: [const { AtomicPtr::new(ptr::null_mut()) }; SLOTS],
         }
+    }
+
+    /// The slots where a value of type `T` can be, in order.
+    #[inline]
+    fn slots_of<T: 'static>(&self) -> impl Iterator<Item = &AtomicPtr<UserData>> {
+        let mut hasher = super::IdHasher::default();
+        TypeId::of::<T>().hash(&mut hasher);
+        let (before, after) = self.slots.split_at(hasher.finish() as usize % SLOTS);
+        after.iter().chain(before)
     }
 
     /// Attempt to access the wrapped user data of a given type
@@ -124,6 +151,17 @@ impl UserDataMap {
     /// Will return `None` if no value of type `T` is stored in this `UserDataMap`
     /// and accessible from this thread
     pub fn get<T: 'static>(&self) -> Option<&T> {
+        for slot in self.slots_of::<T>() {
+            let data = slot.load(Ordering::Acquire);
+            if data.is_null() {
+                return None;
+            }
+            // SAFETY: it points to a value of `list`, which neither moves nor drops them until it is dropped.
+            if let Some(val) = unsafe { &*data }.get::<T>() {
+                return Some(val);
+            }
+        }
+        // There are no free slots.
         for user_data in &self.list {
             if let Some(val) = user_data.get::<T>() {
                 return Some(val);
@@ -201,14 +239,26 @@ impl UserDataMap {
     fn insert<T: 'static, F: FnOnce() -> T>(&self, init: F) {
         let data = UserData::new();
         data.set(init);
-        self.list.append(data);
+        self.append::<T>(data);
     }
 
     /// Insert a value into the user data.
     fn insert_threadsafe<T: Send + Sync + 'static, F: FnOnce() -> T>(&self, init: F) {
         let data = UserData::new();
         data.set_threadsafe(init);
-        self.list.append(data);
+        self.append::<T>(data);
+    }
+
+    fn append<T: 'static>(&self, data: UserData) {
+        let data = self.list.append(data);
+        for slot in self.slots_of::<T>() {
+            if slot
+                .compare_exchange(ptr::null_mut(), data, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -264,11 +314,17 @@ mod list {
             Self::new_internal(None)
         }
 
-        pub fn append(&self, value: T) {
-            self.append_list(AppendList::new_internal(Some(Box::new(Node {
+        /// The pointer is valid until the list is dropped.
+        pub fn append(&self, value: T) -> *mut T {
+            let node = Self::node_into_raw(Some(Box::new(Node {
                 value,
                 next: AppendList::new(),
-            }))));
+            })));
+            // SAFETY: it was just created, and from here on the list owns it.
+            unsafe {
+                self.append_ptr(node);
+                &raw mut (*node).value
+            }
         }
 
         unsafe fn append_ptr(&self, p: *mut Node<T>) {
@@ -285,12 +341,6 @@ mod list {
                     }
                 }
             }
-        }
-
-        pub fn append_list(&self, other: AppendList<T>) {
-            let p = other.0.load(Ordering::Acquire);
-            mem::forget(other);
-            unsafe { self.append_ptr(p) };
         }
 
         pub fn iter(&self) -> AppendListIterator<'_, T> {
@@ -383,5 +433,45 @@ mod tests {
         assert!(map.insert_if_missing(|| 42usize));
         assert!(!map.insert_if_missing(|| 43usize));
         assert_eq!(map.get::<usize>(), Some(&42));
+    }
+
+    /// With more types than slots, the rest are looked for in the list.
+    #[test]
+    fn more_types_than_slots() {
+        struct Numbered<const N: usize>(usize);
+        fn insert<const N: usize>(map: &UserDataMap) {
+            assert!(map.get::<Numbered<N>>().is_none());
+            assert!(map.insert_if_missing(|| Numbered::<N>(N)));
+        }
+        fn check<const N: usize>(map: &UserDataMap) {
+            assert_eq!(map.get::<Numbered<N>>().map(|n| n.0), Some(N));
+        }
+        macro_rules! all {
+            ($what:ident, $map:expr, $($high:literal)*) => { $(all!(@ $what, $map, $high, 0 1 2 3 4 5 6 7 8 9);)* };
+            (@ $what:ident, $map:expr, $high:literal, $($low:literal)*) => { $($what::<{ $high * 10 + $low }>($map);)* };
+        }
+        let map = UserDataMap::new();
+        all!(insert, &map, 0 1 2 3 4 5 6 7);
+        all!(check, &map, 0 1 2 3 4 5 6 7);
+        assert!(map.get::<Numbered<80>>().is_none());
+    }
+
+    #[test]
+    fn each_type_has_its_value() {
+        let map = UserDataMap::new();
+        map.insert_if_missing(|| 1u32);
+        map.insert_if_missing_threadsafe(|| "two");
+        map.insert_if_missing(|| 3u64);
+
+        assert_eq!(map.get::<u32>(), Some(&1));
+        assert_eq!(map.get::<&str>(), Some(&"two"));
+        assert_eq!(map.get::<u64>(), Some(&3));
+        assert_eq!(map.get::<i32>(), None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(map.get::<&str>(), Some(&"two"));
+                assert_eq!(map.get::<u32>(), None);
+            });
+        });
     }
 }
