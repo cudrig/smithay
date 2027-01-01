@@ -902,6 +902,22 @@ impl GlesRenderer {
     }
 }
 
+/// How many pixels are uploaded in what the calls to upload one rectangle take.
+#[cfg(feature = "wayland_frontend")]
+const PIXELS_PER_UPLOAD: i64 = 1000;
+
+/// The box around `damage`, if uploading it takes less than going through its rectangles one by one.
+#[cfg(feature = "wayland_frontend")]
+fn upload_together(damage: &[Rectangle<i32, BufferCoord>]) -> Option<Rectangle<i32, BufferCoord>> {
+    let around = damage.iter().copied().reduce(Rectangle::merge)?;
+    let pixels = i64::from(around.size.w) * i64::from(around.size.h);
+    let damaged = damage
+        .iter()
+        .fold(0i64, |sum, r| sum.saturating_add(i64::from(r.size.w) * i64::from(r.size.h)));
+    let calls = damage.len() as i64 - 1;
+    (calls > 0 && pixels.saturating_sub(damaged) < calls * PIXELS_PER_UPLOAD).then_some(around)
+}
+
 #[cfg(feature = "wayland_frontend")]
 impl ImportMemWl for GlesRenderer {
     #[instrument(level = "trace", parent = &self.span, skip(self))]
@@ -1024,6 +1040,8 @@ impl ImportMemWl for GlesRenderer {
                     );
                 } else {
                     let buffer_rect = Rectangle::from_size(Size::from((width, height)));
+                    let around = upload_together(damage);
+                    let damage = around.as_ref().map_or(damage, std::slice::from_ref);
                     for region in damage.iter().filter_map(|r| r.intersection(buffer_rect)) {
                         trace!("Uploading partial shm texture");
                         self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, region.loc.x);
@@ -3433,6 +3451,24 @@ mod tests {
     use super::build_texture_mat;
     use crate::utils::{Buffer, Physical, Rectangle, Size, Transform};
     use glam::Vec3;
+
+    #[cfg(feature = "wayland_frontend")]
+    #[test]
+    fn rectangles_are_uploaded_together_when_it_takes_less() {
+        use super::{upload_together, BufferCoord, Rectangle};
+        let rect = |x: i32, y: i32, w: i32, h: i32| Rectangle::<i32, BufferCoord>::new((x, y).into(), (w, h).into());
+
+        assert_eq!(upload_together(&[]), None);
+        assert_eq!(upload_together(&[rect(3, 4, 5, 6)]), None);
+        // the two ends of a big image are not worth all that is in between
+        assert_eq!(upload_together(&[rect(0, 0, 10, 10), rect(2000, 1000, 10, 10)]), None);
+        // a cursor that moves one place in a line of text is
+        assert_eq!(upload_together(&[rect(100, 40, 10, 20), rect(112, 40, 10, 20)]), Some(rect(100, 40, 22, 20)));
+        let specks: Vec<_> = (0..1024).map(|i| rect(i % 32 * 2, i / 32 * 2, 1, 1)).collect();
+        assert_eq!(upload_together(&specks), Some(rect(0, 0, 63, 63)));
+        let absurd = [rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX); 9];
+        assert_eq!(upload_together(&absurd), Some(absurd[0]));
+    }
 
     #[test]
     fn texture_normal_double_size() {
