@@ -365,24 +365,28 @@ impl LayerMap {
                 let location: Point<i32, Logical> = (x.0, y.0).into();
 
                 if let ExclusiveZone::Exclusive(amount) = data.exclusive_zone {
-                    let amount = Saturating(amount as i32);
+                    // A margin below zero can take the whole zone away, but not give back
+                    // what the other layers reserve.
+                    let with_margin = |margin: i32| {
+                        Saturating(i32::try_from(amount).unwrap_or(i32::MAX).saturating_add(margin).max(0))
+                    };
 
                     match effective_exclusive_edge(&data) {
                         Some(Anchor::TOP) => {
-                            let sum = amount + Saturating(data.margin.top);
+                            let sum = with_margin(data.margin.top);
                             zone.loc.y += sum;
                             zone.size.h -= sum;
                         }
                         Some(Anchor::BOTTOM) => {
-                            zone.size.h -= amount + Saturating(data.margin.bottom);
+                            zone.size.h -= with_margin(data.margin.bottom);
                         }
                         Some(Anchor::LEFT) => {
-                            let sum = amount + Saturating(data.margin.left);
+                            let sum = with_margin(data.margin.left);
                             zone.loc.x += sum;
                             zone.size.w -= sum;
                         }
                         Some(Anchor::RIGHT) => {
-                            zone.size.w -= amount + Saturating(data.margin.right);
+                            zone.size.w -= with_margin(data.margin.right);
                         }
                         // Exclusive edge is always exactly one edge
                         Some(_) => unreachable!(),
