@@ -209,7 +209,6 @@ fn an_effect_does_not_capture_again_for_what_is_in_front() {
     assert!(captures(&mut tracker, &[popup, effect, wallpaper]).is_empty());
 }
 
-/// Repainting only the damage of each frame has to leave the same picture as painting everything.
 #[test]
 fn the_damage_of_many_surfaces_together_is_limited() {
     let mut tracker = OutputDamageTracker::new((400, 400), 1.0, Transform::Normal);
@@ -237,6 +236,7 @@ fn the_damage_of_many_surfaces_together_is_limited() {
     }
 }
 
+/// Repainting only the damage of each frame has to leave the same picture as painting everything.
 #[test]
 fn painting_the_damage_equals_painting_everything() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
